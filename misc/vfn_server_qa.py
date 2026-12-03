@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 HOLDERS = (
     "AmbientTests", "BoilerTests", "ChunkTests", "ExchangerTests", "HeatPumpTests",
-    "DensePlantTests", "InjectorTests", "LiquidPumpTests", "MaintenanceTests", "PressureLineTests", "RadiatorTests", "TurbineTests", "VaporOutletTests", "WaterLineTests",
+    "DensePlantTests", "FeedwaterPlantTests", "InjectorTests", "LiquidPumpTests", "MaintenanceTests", "PressureLineTests", "RadiatorTests", "RefrigerationTests", "TurbineTests", "VaporOutletTests", "WaterLineTests",
 )
 
 
@@ -25,6 +25,7 @@ def main():
     mode.add_argument("--restart", nargs="?", const="water", choices=("water", "oxygen", "radiator"),
                       help="restart a dedicated server with an unfinished heat pump or radiator batch")
     parser.add_argument("--offline", action="store_true", help="use cached dependencies for both Gradle builds")
+    parser.add_argument("--timeout-seconds", type=int, help="Horizon QA deadline per launch, including build preparation")
     parser.add_argument("--report-dir", type=Path, help="new report directory (default: assigned by Horizon QA)")
     args = parser.parse_args()
 
@@ -45,6 +46,8 @@ def main():
     ]
     if args.offline:
         command.extend(["--offline", "--gradle-argument=--offline"])
+    if args.timeout_seconds is not None:
+        command.extend(["--timeout-seconds", str(args.timeout_seconds)])
     if args.restart:
         base = (args.report_dir or ROOT / "build" / "horizonqa" / ("restart-" + str(uuid.uuid4()))).resolve()
         first = base.with_name(base.name + "-before")

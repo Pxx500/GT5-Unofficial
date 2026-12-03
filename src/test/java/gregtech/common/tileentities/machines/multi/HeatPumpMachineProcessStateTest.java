@@ -2,15 +2,36 @@ package gregtech.common.tileentities.machines.multi;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.List;
+
 import net.minecraft.nbt.NBTTagCompound;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import gregtech.api.metatileentity.implementations.integratedfluid.IFNTestSupport;
 import gregtech.api.metatileentity.implementations.integratedfluid.state.IFNCanonicalState;
 import gregtech.common.tileentities.machines.multi.heatpump.HeatPumpMachineProcessState;
 
 class HeatPumpMachineProcessStateTest {
+
+    @ParameterizedTest
+    @ValueSource(ints = { -1, 1 })
+    void reportsUsefulHeatPerWholeEuActuallyPaid(int direction) {
+        double initialKelvin = batch(450).temperature();
+        var state = batch(initialKelvin + direction * 0.001);
+        long before = saved(state).getLong("pumpMicroEu");
+        long[] debit = { 0 };
+        assertEquals(1L, state.advance(direction > 0 ? 300 : 500, 128, eu -> {
+            debit[0] += eu;
+            return true;
+        }));
+        long heat = direction * (saved(state).getLong("pumpMicroEu") - before);
+        assertTrue(state.ready() && heat > 0 && heat < 1_000_000L);
+        assertEquals(heat / (1e6 * debit[0]), state.metrics().effectiveCop(), 1e-6);
+    }
 
     @Test
     void interruptedBatchResumesWithThePaidHeatAndOriginalTarget() {
@@ -31,7 +52,7 @@ class HeatPumpMachineProcessStateTest {
     void thermostatUsesInletSubstanceBeforeTakingTheFirstCharge() {
         var source = IFNTestSupport.newNetwork(IFNTestSupport.waterFluid(), 10000, 0, 20);
         var pump = new HeatPumpMachineProcessState();
-        var intake = new HeatPumpMachineProcessState.Intake(source, null, 1000, 1, false);
+        var intake = new HeatPumpMachineProcessState.Intake(source, 1000, 1, false);
         source.replaceCanonicalState(IFNCanonicalState.fromRaw("oxygen", 10_000_000, 3_251_000_000_000L));
         assertFalse(pump.fill(intake, 800, 0, 0));
         assertEquals(10_000_000, source.getAmountQ());
@@ -45,8 +66,11 @@ class HeatPumpMachineProcessStateTest {
     @Test
     void decliningTheElectricalDebitLeavesAllFluidAndWorkUnchanged() {
         var state = batch(470);
+        assertEquals(128, state.advance(300, 128, eu -> true));
+        var paidMetrics = state.metrics();
         var before = saved(state);
-        assertEquals(0, state.advance(300, 128, work -> false));
+        assertEquals(0, state.advance(400, 128, work -> false));
+        assertEquals(paidMetrics, state.metrics());
         assertEquals(before, saved(state));
         assertEquals(0, state.advance(300, 0, work -> fail("No power to draw")));
         assertEquals(before, saved(state));
@@ -65,12 +89,10 @@ class HeatPumpMachineProcessStateTest {
     }
 
     @Test
-    void secondInletWithoutPressureCannotDebitTheFirstInlet() {
+    void splitInletMustOvercomeBothHeelsBeforeTakingFluid() {
         var water = IFNTestSupport.waterFluid();
-        var red = IFNTestSupport.newNetwork(water, 10000, 0, 20);
-        var blue = IFNTestSupport.newNetwork(water, 10000, 0, 20);
-        red.replaceCanonicalState(IFNCanonicalState.fromRaw("water", 10_000_000, 10_423_434_875_000L));
-        IFNTestSupport.restoreDrySteamAt475K(blue, 0.5);
+        var source = IFNTestSupport.newNetwork(water, 10000, 0, 20);
+        IFNTestSupport.restoreDrySteamAt475K(source, 0.5);
         var pump = new HeatPumpMachineProcessState();
         var heels = new NBTTagCompound();
         // A 1 kg steam heel at 475 K in the blue working chamber provides about 2.19 bar
@@ -79,45 +101,42 @@ class HeatPumpMachineProcessStateTest {
         heels.setLong("pumpPartnerMicroEu", 2_242_506_000_000L);
         pump.load(heels);
         var before = saved(pump);
-        var redBefore = red.getCanonicalState();
-        var blueBefore = blue.getCanonicalState();
-        var inlets = new HeatPumpMachineProcessState.Intake(red, blue, 100, 1, false);
-        assertFalse(pump.fillForPower(inlets, 128, true));
+        var sourceBefore = source.getCanonicalState();
+        var intake = new HeatPumpMachineProcessState.Intake(source, 100, 0.5, false);
+        assertTrue(pump.inletPressureTooLow(intake));
+        assertFalse(pump.fillForPower(intake, 128, true));
         assertEquals(before, saved(pump));
-        assertEquals(redBefore.substanceAmount().rawUnits(), red.getAmountQ());
-        assertEquals(redBefore.totalEnergy().rawUnits(), red.getCanonicalState().totalEnergy().rawUnits());
-        assertEquals(blueBefore.substanceAmount().rawUnits(), blue.getAmountQ());
-        assertEquals(blueBefore.totalEnergy().rawUnits(), blue.getCanonicalState().totalEnergy().rawUnits());
+        assertEquals(sourceBefore.substanceAmount().rawUnits(), source.getAmountQ());
+        assertEquals(sourceBefore.totalEnergy().rawUnits(), source.getCanonicalState().totalEnergy().rawUnits());
 
-        IFNTestSupport.restoreDrySteamAt475K(blue, 4);
-        blueBefore = blue.getCanonicalState();
-        assertTrue(pump.fillForPower(inlets, 128, true));
+        IFNTestSupport.restoreDrySteamAt475K(source, 4);
+        sourceBefore = source.getCanonicalState();
+        assertFalse(pump.inletPressureTooLow(intake));
+        assertTrue(pump.fillForPower(intake, 128, true));
         var charged = saved(pump);
-        assertTrue(redBefore.substanceAmount().rawUnits() > red.getAmountQ());
-        assertTrue(blueBefore.substanceAmount().rawUnits() > blue.getAmountQ());
-        assertEquals(redBefore.substanceAmount().rawUnits(), red.getAmountQ() + charged.getLong("pumpMicroKg"));
-        assertEquals(blueBefore.substanceAmount().rawUnits() + 1_000_000, blue.getAmountQ() + charged.getLong("pumpPartnerMicroKg"));
-        assertEquals(redBefore.totalEnergy().rawUnits(), red.getCanonicalState().totalEnergy().rawUnits() + charged.getLong("pumpMicroEu"));
-        assertEquals(blueBefore.totalEnergy().rawUnits() + heels.getLong("pumpPartnerMicroEu"),
-            blue.getCanonicalState().totalEnergy().rawUnits() + charged.getLong("pumpPartnerMicroEu"));
+        assertTrue(charged.getLong("pumpMicroKg") > 0);
+        assertTrue(charged.getLong("pumpPartnerMicroKg") > heels.getLong("pumpPartnerMicroKg"));
+        assertEquals(sourceBefore.substanceAmount().rawUnits() + heels.getLong("pumpPartnerMicroKg"),
+            source.getAmountQ() + charged.getLong("pumpMicroKg") + charged.getLong("pumpPartnerMicroKg"));
+        assertEquals(sourceBefore.totalEnergy().rawUnits() + heels.getLong("pumpPartnerMicroEu"),
+            source.getCanonicalState().totalEnergy().rawUnits() + charged.getLong("pumpMicroEu")
+                + charged.getLong("pumpPartnerMicroEu"));
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(HeatPumpMachineProcessState.Layout.class)
+    @ParameterizedTest
+    @EnumSource(value = HeatPumpMachineProcessState.Layout.class, names = { "SINGLE", "SPLIT" })
     void admittedFluidWithinToleranceMovesWithoutElectricity(HeatPumpMachineProcessState.Layout layout) {
         var water = IFNTestSupport.waterFluid();
-        var red = IFNTestSupport.newNetwork(water, 10000, 0, 20);
-        var blue = IFNTestSupport.newNetwork(water, 10000, 0, 20);
+        var source = IFNTestSupport.newNetwork(water, 10000, 0, 20);
         var out = IFNTestSupport.newNetwork(water, 10000, 0, 20);
         var out2 = IFNTestSupport.newNetwork(water, 10000, 0, 20);
         var wet = IFNCanonicalState.fromRaw("water", 10_000_000, 10_423_434_875_000L);
-        red.replaceCanonicalState(wet);
-        boolean separate = layout == HeatPumpMachineProcessState.Layout.EXCHANGER;
-        if (separate) blue.replaceCanonicalState(wet);
+        source.replaceCanonicalState(wet);
         var pump = new HeatPumpMachineProcessState();
-        var intake = new HeatPumpMachineProcessState.Intake(red, separate ? blue : null, 100,
+        var intake = new HeatPumpMachineProcessState.Intake(source, 100,
             layout == HeatPumpMachineProcessState.Layout.SPLIT ? 0.5 : 1, false);
         assertTrue(pump.fill(intake, 350, 150, 150));
+        assertEquals(layout, pump.layout());
         assertTrue(pump.ready());
         assertEquals(0, pump.advance(300, 128, eu -> fail("No conditioning requested")));
         assertTrue(pump.discharge(out, out2));
@@ -127,30 +146,18 @@ class HeatPumpMachineProcessStateTest {
         var heel = saved(pump);
         long mass = heel.getLong("pumpMicroKg") + heel.getLong("pumpPartnerMicroKg");
         long energy = heel.getLong("pumpMicroEu") + heel.getLong("pumpPartnerMicroEu");
-        for (var network : java.util.List.of(red, blue, out, out2)) {
+        for (var network : List.of(source, out, out2)) {
             mass += network.getAmountQ();
             energy += network.getCanonicalState().totalEnergy().rawUnits();
         }
-        assertEquals((separate ? 2 : 1) * wet.substanceAmount().rawUnits(), mass);
-        assertEquals((separate ? 2 : 1) * wet.totalEnergy().rawUnits(), energy);
-    }
-
-    @Test
-    void exchangerCannotDrawTwoIndependentStreamsFromOneChamber() {
-        var source = IFNTestSupport.newNetwork(IFNTestSupport.waterFluid(), 10000, 0, 20);
-        var wet = IFNCanonicalState.fromRaw("water", 10_000_000, 10_423_434_875_000L);
-        source.replaceCanonicalState(wet);
-        var pump = new HeatPumpMachineProcessState();
-        assertFalse(pump.fill(new HeatPumpMachineProcessState.Intake(source, source, 100, 1, false), 400, 0, 0));
-        assertFalse(pump.active());
-        assertEquals(wet.substanceAmount().rawUnits(), source.getAmountQ());
-        assertEquals(wet.totalEnergy().rawUnits(), source.getCanonicalState().totalEnergy().rawUnits());
+        assertEquals(wet.substanceAmount().rawUnits(), mass);
+        assertEquals(wet.totalEnergy().rawUnits(), energy);
     }
 
     @Test
     void backpressureUsesThePhysicalPortColorOfTheSavedBatch() {
         var tag = saved(batch(470));
-        tag.setBoolean("pumpExchanger", true);
+        tag.setBoolean("pumpSplit", true);
         tag.setBoolean("pumpOutputReady", true);
         tag.setBoolean("pumpBluePrimary", true);
         tag.setString("pumpPartnerSubstance", "water");
@@ -171,7 +178,7 @@ class HeatPumpMachineProcessStateTest {
         assertEquals(HeatPumpMachineProcessState.PressureBlock.NONE, pump.blockedOutlet(low, secondHigh));
     }
 
-    private static HeatPumpMachineProcessState batch(int target) {
+    private static HeatPumpMachineProcessState batch(double target) {
         var tag = new NBTTagCompound();
         tag.setString("pumpSubstance", "water");
         tag.setLong("pumpMicroKg", 100_000);

@@ -514,8 +514,10 @@ public class MTEHeatPumpGui extends MTEMultiBlockBaseGui<MTEHeatPump> {
                 return true;
             })
             .tooltipBuilder(t -> t.addLine(IKey.str("Heat Exchanger Mode"))
-                .addLine(IKey.str("Exchange heat between two fluid streams"))
-                .addLine(IKey.str("Requires colored hatches (Hot=Red, Cold=Blue)")));
+                .addLine(IKey.str("Moves heat from the blue stream to the red stream"))
+                .addLine(IKey.str("Both inlets need pressure above their own outlets"))
+                .addLine(IKey.str("Target temperature applies before the outlet pressure drop"))
+                .addLine(IKey.str("If either stream stalls, neither moves")));
     }
 
     /**

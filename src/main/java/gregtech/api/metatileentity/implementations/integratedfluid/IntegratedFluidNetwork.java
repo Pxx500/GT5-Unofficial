@@ -5,10 +5,12 @@ import java.math.MathContext;
 import java.math.RoundingMode;
 import java.util.HashSet;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.LongPredicate;
 
 import net.minecraftforge.fluids.Fluid;
 import net.minecraftforge.fluids.FluidRegistry;
@@ -51,7 +53,7 @@ public class IntegratedFluidNetwork {
     public static final float AMBIENT_TEMPERATURE = 300.0f;
 
     /** Passive pipe conductance in EU per tick per kelvin of temperature difference. */
-    public static final double PIPE_CONDUCTANCE_EU_PER_TICK_KELVIN = 0.05;
+    public static final double PIPE_CONDUCTANCE_EU_PER_TICK_KELVIN = 0.005;
     private long ambientExchangeTick = Long.MIN_VALUE;
     private long ambientHeatMicroEu;
 
@@ -591,25 +593,37 @@ public class IntegratedFluidNetwork {
         return next;
     }
 
-    public record WorkingPair(ClosedFluidChamber primary, ClosedFluidChamber partner) {}
-
-    /** Each inlet meters its own source liters. Install both debits only after both charges fit. */
-    public WorkingPair fillIndependentChambers(IntegratedFluidNetwork other, ClosedFluidChamber primary,
-        ClosedFluidChamber partner, int liters) {
-        if (other == null || other == this || !IFNNetworkTransferGate.canProvideToMachine(this)
-            || !IFNNetworkTransferGate.canProvideToMachine(other) || !hasSolvedFluid() || !other.hasSolvedFluid()) return null;
-        var limit = BigDecimal.valueOf(liters);
-        var first = chamber.meteredTransferTo(primary, limit, Double.MAX_VALUE);
-        if (first.transferredMassKg().signum() == 0) return null;
-        var second = other.chamber.meteredTransferTo(partner, limit, Double.MAX_VALUE);
-        if (second.transferredMassKg().signum() == 0) return null;
+    /** One paid stroke crosses four distinct port networks or leaves all four unchanged. */
+    public ClosedFluidChamber.FlowPair conditionFlowPair(IntegratedFluidNetwork outlet, IntegratedFluidNetwork other,
+        IntegratedFluidNetwork otherOutlet, int liters, OptionalDouble thermostat, boolean heating, long budgetEu,
+        double targetCop, double toleranceK, LongPredicate pay) {
+        if (other == null || other == this || other == outlet || this == otherOutlet || outlet == otherOutlet
+            || !canTransferTo(outlet) || !other.canTransferTo(otherOutlet) || !hasSolvedFluid() || !other.hasSolvedFluid())
+            return null;
+        var move = chamber.conditionFlowPair(outlet.chamber, other.chamber, otherOutlet.chamber, liters,
+            thermostat.orElseGet(() -> chamber.temperatureLimit(heating)), heating, budgetEu, targetCop, toleranceK);
+        if (move == null) return null;
+        var primary = move.primary();
+        var partner = move.partner();
+        IFNCanonicalState primarySource, primaryReceiver, partnerSource, partnerReceiver;
         try {
-            IFNCanonicalState.fromChamber(first.receiver());
-            IFNCanonicalState.fromChamber(second.receiver());
+            primarySource = IFNCanonicalState.fromChamber(primary.source());
+            primaryReceiver = IFNCanonicalState.fromChamber(primary.receiver());
+            partnerSource = IFNCanonicalState.fromChamber(partner.source());
+            partnerReceiver = IFNCanonicalState.fromChamber(partner.receiver());
         } catch (ArithmeticException outsideRange) {
             return null;
         }
-        return commitPair(other, first.source(), second.source()) ? new WorkingPair(first.receiver(), second.receiver()) : null;
+        if (move.workEu() > 0 && !pay.test(move.workEu())) return null;
+        installChamber(primary.source(), primarySource);
+        outlet.installChamber(primary.receiver(), primaryReceiver);
+        other.installChamber(partner.source(), partnerSource);
+        otherOutlet.installChamber(partner.receiver(), partnerReceiver);
+        persistState();
+        outlet.persistState();
+        other.persistState();
+        otherOutlet.persistState();
+        return move;
     }
 
     private ClosedFluidChamber settleMachinePort(ClosedFluidChamber previous, ClosedFluidChamber.FluidTransfer move,

@@ -466,6 +466,40 @@ public class PressureLineTests {
             }).thenSucceed();
     }
 
+    @GameTest(template = "regulator", timeoutTicks = 400)
+    public static void sealedCoolantCoolsBelowCriticalTemperature(GameTestHelper h) {
+        coolDenseCharge(h, "ic2coolant", 650, 28_409_780_894_763L);
+    }
+
+    @GameTest(template = "regulator", timeoutTicks = 400)
+    public static void sealedSupercoolantCoolsBelowCriticalTemperature(GameTestHelper h) {
+        coolDenseCharge(h, "supercoolant", 680, 34_038_484_987_215L);
+    }
+
+    private static void coolDenseCharge(GameTestHelper h, String id, double criticalK, long heat) {
+        var line = place(h, false);
+        var meter = new AmbientTests.AmbientMeter(h, line.first::getNetwork);
+        long mass = 15_000_000L;
+        h.startSequence().thenWaitUntil(() -> line.ready(h)).thenExecute(() -> {
+            var network = line.first.getNetwork();
+            network.replaceCanonicalState(IFNCanonicalState.fromRaw(id, mass, heat));
+            h.assertEquals(PureFluid.DenseRegion.SUPERCRITICAL, network.getSolvedState().get().denseRegion(),
+                "Prepared supercritical charge");
+            h.assertTrue(Math.abs(network.getTemperature() - (criticalK + 0.02)) < 0.001, "Initial temperature");
+        }).thenWaitUntil(() -> {
+            line.ready(h);
+            var network = line.first.getNetwork();
+            h.assertTrue(network.getTemperature() < criticalK, "Ambient cooling crossed the critical temperature");
+            h.assertEquals(PureFluid.DenseRegion.CROSSOVER, network.getSolvedState().get().denseRegion(),
+                "Still a homogeneous charge below the critical temperature");
+            h.assertEquals(mass, network.getAmountQ(), "Sealed pipes retained all coolant");
+            h.assertTrue(meter.heatMicroEu() < 0, "Heat reached the environment");
+            h.assertEquals(heat, meter.withoutAmbient(network), "No energy reset at the phase boundary");
+            h.recordDiagnostic(id + " cooled to " + network.getTemperature() + " K at " + network.getPressure()
+                + " bar with " + meter.heatMicroEu() + " microEU of ambient exchange");
+        }).thenSucceed();
+    }
+
     @GameTest(template = "regulator", timeoutTicks = 240)
     public static void ordinaryMiddlePipeIsTheRupturePoint(GameTestHelper h) {
         var line = place(h, true);

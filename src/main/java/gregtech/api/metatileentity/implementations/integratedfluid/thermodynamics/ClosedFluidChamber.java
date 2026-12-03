@@ -9,6 +9,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.OptionalInt;
 
+import gregtech.api.metatileentity.implementations.integratedfluid.IFNMachineThermo;
+
 /** A fluid inventory whose energy includes both fluid internal energy and passive mechanical compliance. */
 public final class ClosedFluidChamber {
 
@@ -462,6 +464,136 @@ public final class ClosedFluidChamber {
         private FluidTransfer(ClosedFluidChamber source, ClosedFluidChamber receiver, BigDecimal mass, BigDecimal energy) {
             this(source, receiver, mass, energy, 0, false);
         }
+    }
+
+    public record FlowPair(FluidTransfer primary, FluidTransfer partner, long workEu, double usefulHeatEu,
+        double primaryTemperatureK, double partnerTemperatureK) {
+
+        FlowPair conservingEntropy(BigDecimal before) {
+            var after = primary.source.entropyEuPerKelvin().add(primary.receiver.entropyEuPerKelvin())
+                .add(partner.source.entropyEuPerKelvin()).add(partner.receiver.entropyEuPerKelvin());
+            return after.compareTo(before) >= 0 ? this : null;
+        }
+    }
+
+    /**
+     * Plans both ports without changing any inventory. A null result moves neither portion.
+     * Transfers report donor enthalpy before conditioning. Temperatures describe the unmixed streams
+     * at their respective post-draw inlet pressures. Directional tolerance permits an unchanged
+     * stream, but does not shift the target of a paid stroke. Zero target COP disables the lift stop.
+     */
+    public FlowPair conditionFlowPair(ClosedFluidChamber primaryOut, ClosedFluidChamber otherIn, ClosedFluidChamber otherOut,
+        int liters, double targetKelvin, boolean heating, long budgetEu, double targetCop, double toleranceK) {
+        if (liters <= 0 || budgetEu < 0 || !supportsTemperature(targetKelvin) || !Double.isFinite(targetCop)
+            || !Double.isFinite(toleranceK) || toleranceK < 0
+            || targetCop != 0 && targetCop <= 1 || this == otherIn || this == otherOut || primaryOut == otherIn
+            || primaryOut == otherOut) return null;
+        var cap = BigDecimal.valueOf(liters);
+        var a = meteredTransferTo(primaryOut, cap, Double.MAX_VALUE);
+        var b = otherIn.meteredTransferTo(otherOut, cap, Double.MAX_VALUE);
+        var entropy = entropyEuPerKelvin().add(primaryOut.entropyEuPerKelvin())
+            .add(otherIn.entropyEuPerKelvin()).add(otherOut.entropyEuPerKelvin());
+        while (a.transferredMassKg.signum() > 0 && b.transferredMassKg.signum() > 0) {
+            try {
+                var plan = conditionStreams(a, primaryOut, b, otherOut, targetKelvin, heating, budgetEu, targetCop, toleranceK, entropy);
+                if (plan != null || budgetEu == 0) return plan;
+            } catch (PureFluid.UnsupportedStateException unsupported) {
+                // A smaller portion may remain within the calibrated range
+            }
+            // The leg receiving heat can lose its head after conditioning
+            cap = cap.divide(BigDecimal.valueOf(2));
+            if (heating) a = meteredTransferTo(primaryOut, cap, Double.MAX_VALUE);
+            else b = otherIn.meteredTransferTo(otherOut, cap, Double.MAX_VALUE);
+        }
+        return null;
+    }
+
+    private static double streamTemperature(FluidTransfer port, BigDecimal heat) {
+        double h = port.transportedEnergyEu.add(heat).divide(port.transferredMassKg, MathContext.DECIMAL128).doubleValue();
+        return port.source.fluid.streamKelvin(h, port.source.pressurePa());
+    }
+
+    private static FlowPair conditionStreams(FluidTransfer a, ClosedFluidChamber primaryOut, FluidTransfer b,
+        ClosedFluidChamber otherOut, double target, boolean heating, long budget, double stopCop, double toleranceK,
+        BigDecimal entropy) {
+        double start = streamTemperature(a, BigDecimal.ZERO), other = streamTemperature(b, BigDecimal.ZERO);
+        double lift = heating ? start - other : other - start;
+        if ((heating ? target - start : start - target) <= toleranceK || stopCop > 0 && lift * stopCop >= start)
+            return new FlowPair(a, b, 0, 0, start, other);
+        if (budget == 0) return null;
+
+        double h = a.source.fluid.streamEnthalpy(target, a.source.pressurePa(), !heating);
+        var targetHeat = a.transferredMassKg.multiply(BigDecimal.valueOf(h)).subtract(a.transportedEnergyEu);
+        if ((heating ? targetHeat.signum() : -targetHeat.signum()) <= 0) return null;
+        var available = BigDecimal.valueOf(budget);
+        double initialCop = effectiveCop(start, start, other, heating);
+        var hi = targetHeat.abs().min(available.multiply(BigDecimal.valueOf(initialCop))).setScale(6, RoundingMode.DOWN);
+        // Bound both stream endpoints for the largest offer. Ordinary power-limited strokes need no heat search
+        double end = streamTemperature(a, heating ? hi : hi.negate());
+        double farPartner;
+        try {
+            farPartner = streamTemperature(b, heating ? hi.negate() : hi.add(available));
+        } catch (PureFluid.UnsupportedStateException limit) {
+            farPartner = b.source.temperatureLimit(!heating);
+        }
+        double conservativeCop = effectiveCop(start, end, heating ? Math.min(other, farPartner) : Math.max(other, farPartner), heating);
+        var offer = hi.min(available.multiply(BigDecimal.valueOf(conservativeCop))).setScale(6, RoundingMode.DOWN);
+        var lo = BigDecimal.ZERO;
+        FlowPair best = null;
+        for (var trial = offer; trial.compareTo(lo) > 0; trial = hi.add(lo).divide(BigDecimal.valueOf(2), 6, RoundingMode.DOWN)) {
+            try {
+                var candidate = tryConditionStreams(a, primaryOut, b, otherOut, start, other, heating ? trial : trial.negate(), budget, stopCop);
+                if (candidate != null) candidate = candidate.conservingEntropy(entropy);
+                if (candidate != null) {
+                    if (trial == offer) return candidate;
+                    best = candidate;
+                    lo = trial;
+                    continue;
+                }
+            } catch (PureFluid.UnsupportedStateException unsupported) {
+                // Keep the largest valid heat packet, without changing either outlet
+            }
+            hi = trial;
+        }
+        return best;
+    }
+
+    private static double effectiveCop(double start, double end, double reservoir, boolean heating) {
+        double cop = IFNMachineThermo.computeReservoirHeatPumpMetrics(start, end, reservoir, heating).effectiveCop();
+        return heating ? Math.max(1, cop) : cop;
+    }
+
+    private static FlowPair tryConditionStreams(FluidTransfer a, ClosedFluidChamber primaryOut, FluidTransfer b,
+        ClosedFluidChamber otherOut, double start, double other, BigDecimal q, long budget, double stopCop) {
+        boolean heating = q.signum() > 0;
+        double end = streamTemperature(a, q), partnerEnd = other;
+        BigDecimal useful = q.abs();
+        long work = 0;
+        BigDecimal counter = BigDecimal.ZERO;
+        // The partner outlet changes the lift. Price against it as well as the inlet before accepting work
+        for (int pass = 0; pass < 12; pass++) {
+            double reservoir = heating ? Math.min(other, partnerEnd) : Math.max(other, partnerEnd);
+            double cop = effectiveCop(start, end, reservoir, heating);
+            var cost = useful.divide(BigDecimal.valueOf(cop), 0, RoundingMode.CEILING);
+            if (cost.compareTo(BigDecimal.valueOf(budget)) > 0) return null;
+            if (cost.longValueExact() <= work) {
+                if (stopCop > 0 && (heating ? end - partnerEnd : partnerEnd - end) * stopCop > end) return null;
+                var primary = conditionedOutlet(a, primaryOut, q);
+                var partner = conditionedOutlet(b, otherOut, counter);
+                return primary == null || partner == null ? null : new FlowPair(primary, partner, work, useful.doubleValue(), end, partnerEnd);
+            }
+            work = cost.longValueExact();
+            counter = BigDecimal.valueOf(work).subtract(q);
+            partnerEnd = streamTemperature(b, counter);
+        }
+        return null;
+    }
+
+    private static FluidTransfer conditionedOutlet(FluidTransfer port, ClosedFluidChamber resident, BigDecimal heat) {
+        var conditionedEnthalpy = port.transportedEnergyEu.add(heat);
+        var outlet = of(port.source.fluid, port.receiver.massKg, resident.volume, resident.totalEnergyEu.add(conditionedEnthalpy));
+        return outlet.pressurePa() <= port.source.pressurePa()
+            ? new FluidTransfer(port.source, outlet, port.transferredMassKg, port.transportedEnergyEu) : null;
     }
 
     /** Returns the complete heated state, or rejects unsupported states without modifying this inventory. */

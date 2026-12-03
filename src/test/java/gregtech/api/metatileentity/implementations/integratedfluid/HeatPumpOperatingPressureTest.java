@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.List;
+import java.util.OptionalDouble;
 import java.util.Random;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -14,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import gregtech.api.metatileentity.implementations.integratedfluid.state.IFNCanonicalState;
 import gregtech.api.metatileentity.implementations.integratedfluid.thermodynamics.ClosedFluidChamber;
@@ -25,10 +28,6 @@ class HeatPumpOperatingPressureTest {
 
     private static Stream<Arguments> normal() {
         return cases(0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20);
-    }
-
-    private static Stream<Arguments> paired() {
-        return cases(0.05, 0.1, 0.5, 1, 2, 5, 10);
     }
 
     private static Stream<Arguments> cases(double... pressures) {
@@ -47,7 +46,7 @@ class HeatPumpOperatingPressureTest {
         long energyBefore = energy(feed) + energy(outlet) + before.getLong("pumpMicroEu");
         long feedBefore = feed.getAmountQ();
         double target = heating ? 499 : 455;
-        boolean filled = pump.fill(new Intake(feed, null, 10, 1, false), target, 0, 0);
+        boolean filled = pump.fill(new Intake(feed, 10, 1, false), target, 0, 0);
         if (steamPortions(bar, kelvin, 10) == 0) {
             assertFalse(filled, "The inlet volume cannot supply one steam portion");
             assertEquals(feedBefore, feed.getAmountQ());
@@ -76,25 +75,24 @@ class HeatPumpOperatingPressureTest {
         assertEquals(readyEnergy, energy(feed) + energy(outlet) + after.getLong("pumpMicroEu"));
     }
 
-    @ParameterizedTest(name = "paired: {0} bar, independent feeds={1}")
-    @MethodSource("paired")
-    void metersBothColorsAndKeepsTheBlockedCharge(double bar, boolean independent) {
+    @ParameterizedTest(name = "split: {0} bar")
+    @ValueSource(doubles = { 0.05, 0.1, 0.5, 1, 2, 5, 10 })
+    void metersBothColorsAndKeepsTheBlockedCharge(double bar) {
         double kelvin = 475;
-        var redFeed = circuit(bar, kelvin);
-        var blueFeed = independent ? circuit(bar * 0.9, kelvin) : null;
+        var feed = circuit(bar, kelvin);
         var redOut = circuit(0.25 * bar, kelvin);
         var blueOut = circuit(1.4 * bar, kelvin);
         var pump = primed(bar, kelvin, true);
-        long feedMass = redFeed.getAmountQ() + (independent ? blueFeed.getAmountQ() : 0);
-        long feedsEnergy = energy(redFeed) + (independent ? energy(blueFeed) : 0);
+        long feedMass = feed.getAmountQ();
+        long feedEnergy = energy(feed);
         var before = saved(pump);
         long redBefore = before.getLong("pumpMicroKg"), blueBefore = before.getLong("pumpPartnerMicroKg");
         long portions = steamPortions(bar, kelvin, 50);
-        boolean filled = pump.fill(new Intake(redFeed, blueFeed, 50, independent ? 1 : 0.35, false), 490, 0, 0);
-        if (independent ? steamPortions(bar * 0.9, kelvin, 50) == 0 : portions * 35 / 100 == 0) {
+        boolean filled = pump.fill(new Intake(feed, 50, 0.35, false), 490, 0, 0);
+        if (portions * 35 / 100 == 0) {
             assertFalse(filled, "Both branches must be able to admit a whole portion");
-            assertEquals(feedMass, redFeed.getAmountQ() + (independent ? blueFeed.getAmountQ() : 0));
-            assertEquals(feedsEnergy, energy(redFeed) + (independent ? energy(blueFeed) : 0));
+            assertEquals(feedMass, feed.getAmountQ());
+            assertEquals(feedEnergy, energy(feed));
             assertEquals(before, saved(pump));
             return;
         }
@@ -102,13 +100,13 @@ class HeatPumpOperatingPressureTest {
         var admitted = saved(pump);
         long redIn = admitted.getLong("pumpMicroKg") - redBefore, blueIn = admitted.getLong("pumpPartnerMicroKg") - blueBefore;
         assertTrue(redIn > 0 && blueIn > 0);
-        assertTrue(redFeed.getPressurePa() + 1e-6 >= workingPa(admitted, false));
-        assertTrue((independent ? blueFeed : redFeed).getPressurePa() + 1e-6 >= workingPa(admitted, true));
-        assertEquals(feedMass, redFeed.getAmountQ() + (independent ? blueFeed.getAmountQ() : 0) + redIn + blueIn);
+        assertTrue(feed.getPressurePa() + 1e-6 >= workingPa(admitted, false));
+        assertTrue(feed.getPressurePa() + 1e-6 >= workingPa(admitted, true));
+        assertEquals(feedMass, feed.getAmountQ() + redIn + blueIn);
         assertEquals(0, redIn % 6250);
         assertEquals(0, blueIn % 6250);
-        if (!independent) assertEquals(((redIn + blueIn) / 6250 * 35 / 100) * 6250, redIn);
-        assertEquals(feedsEnergy + sumEnergy(before), energy(redFeed) + (independent ? energy(blueFeed) : 0) + sumEnergy(admitted));
+        assertEquals(((redIn + blueIn) / 6250 * 35 / 100) * 6250, redIn);
+        assertEquals(feedEnergy + sumEnergy(before), energy(feed) + sumEnergy(admitted));
         long[] paid = { 0 };
         pump.advance(300, 2_000_000L, eu -> { paid[0] += eu; return true; });
         assertTrue(pump.ready() && paid[0] > 0, "Both streams must complete the paid stroke");
@@ -137,11 +135,10 @@ class HeatPumpOperatingPressureTest {
     }
 
     @Test
-    void pairedCoolingStopsPayingWhenThePartnerCannotTakeMoreHeat() {
+    void splitCoolingStopsPayingWhenThePartnerCannotTakeMoreHeat() {
         var source = circuit(1, 950);
-        var other = circuit(0.9, 950);
         var pump = primed(1, 950, true);
-        assertTrue(pump.fill(new Intake(source, other, 100, 1, false), 940, 0, 0));
+        assertTrue(pump.fill(new Intake(source, 175, 0.5, false), 940, 0, 0));
         var initial = saved(pump);
         assertEquals(0, pump.advance(300, 0, eu -> fail("Empty power supply billed")));
         assertFalse(pump.awaitingTemperatureChange());
@@ -175,13 +172,63 @@ class HeatPumpOperatingPressureTest {
     }
 
     @Test
+    void directStrokeCommitsBothLegsOnlyAfterPayment() {
+        var hotIn = circuit(3, 550);
+        var hotOut = circuit(0.5, 510);
+        var coldIn = circuit(2, 540);
+        var coldOut = circuit(0.35, 500);
+        var ports = List.of(hotIn, hotOut, coldIn, coldOut);
+        var before = ports.stream().map(IntegratedFluidNetwork::getCanonicalState).toList();
+        var target = OptionalDouble.of(570);
+        assertNull(hotIn.conditionFlowPair(hotOut, coldIn, hotOut, 100, target, true, 50_000, 0, 0,
+            eu -> fail("Aliased outlets cannot request payment")));
+        assertPortLedgersUnchanged(before, ports);
+
+        long[] offered = { 0 };
+        assertNull(hotIn.conditionFlowPair(hotOut, coldIn, coldOut, 100, target, true, 50_000, 0, 0, eu -> {
+            offered[0] = eu;
+            return false;
+        }));
+        assertTrue(offered[0] > 0, "A valid stroke must reach the payment callback");
+        assertPortLedgersUnchanged(before, ports);
+
+        long[] paid = { 0 };
+        var stroke = hotIn.conditionFlowPair(hotOut, coldIn, coldOut, 100, target, true, 50_000, 0, 0, eu -> {
+            assertEquals(0, paid[0], "A stroke requests payment once");
+            assertPortLedgersUnchanged(before, ports);
+            paid[0] = eu;
+            return true;
+        });
+        assertNotNull(stroke);
+        assertEquals(offered[0], paid[0]);
+        assertEquals(paid[0], stroke.workEu());
+        assertTrue(hotOut.getAmountQ() > before.get(1).substanceAmount().rawUnits());
+        assertTrue(coldOut.getAmountQ() > before.get(3).substanceAmount().rawUnits());
+        assertEquals(before.get(0).substanceAmount().rawUnits() + before.get(1).substanceAmount().rawUnits(),
+            hotIn.getAmountQ() + hotOut.getAmountQ());
+        assertEquals(before.get(2).substanceAmount().rawUnits() + before.get(3).substanceAmount().rawUnits(),
+            coldIn.getAmountQ() + coldOut.getAmountQ());
+        assertEquals(before.stream().mapToLong(state -> state.totalEnergy().rawUnits()).sum() + paid[0] * 1_000_000L,
+            ports.stream().mapToLong(HeatPumpOperatingPressureTest::energy).sum());
+    }
+
+    private static void assertPortLedgersUnchanged(List<IFNCanonicalState> before, List<IntegratedFluidNetwork> ports) {
+        for (int i = 0; i < ports.size(); i++) {
+            var actual = ports.get(i).getCanonicalState();
+            assertEquals(before.get(i).fluidId(), actual.fluidId());
+            assertEquals(before.get(i).substanceAmount().rawUnits(), actual.substanceAmount().rawUnits());
+            assertEquals(before.get(i).totalEnergy().rawUnits(), actual.totalEnergy().rawUnits());
+        }
+    }
+
+    @Test
     void hotSteamAdmissionIsLimitedBeforeItOverheatsTheWorkingChamber() {
         var feed = circuit(20, 990);
         var smallPacket = primed(20, 990, false);
         var largePacket = primed(20, 990, false);
         var otherFeed = circuit(20, 990);
-        assertTrue(smallPacket.fill(new Intake(feed, null, 10, 1, false), 999, 0, 0));
-        assertTrue(largePacket.fill(new Intake(otherFeed, null, 100, 1, false), 999, 0, 0));
+        assertTrue(smallPacket.fill(new Intake(feed, 10, 1, false), 999, 0, 0));
+        assertTrue(largePacket.fill(new Intake(otherFeed, 100, 1, false), 999, 0, 0));
         assertTrue(smallPacket.temperature() < 999);
         assertTrue(largePacket.temperature() <= 1000 && largePacket.temperature() > 999);
         assertTrue(saved(largePacket).getLong("pumpMicroKg") > saved(smallPacket).getLong("pumpMicroKg"));
@@ -205,7 +252,7 @@ class HeatPumpOperatingPressureTest {
         for (int stroke = 0; stroke < 8; stroke++) {
             long energy = energy(feed) + energy(receiver) + saved(pump).getLong("pumpMicroEu");
             long inlet = feed.getAmountQ(), outlet = receiver.getAmountQ();
-            var intake = new Intake(feed, null, liters, 1, false);
+            var intake = new Intake(feed, liters, 1, false);
             var before = saved(pump);
             boolean filled = pump.fill(intake, target, 0, 0);
             if (inlet * liters / 10000 < 6250) {

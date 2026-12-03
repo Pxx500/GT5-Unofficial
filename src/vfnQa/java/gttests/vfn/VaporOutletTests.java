@@ -424,7 +424,7 @@ public class VaporOutletTests {
             }).thenSucceed();
     }
 
-    private static long acceptMv(IGregTechTileEntity tile, ForgeDirection face) {
+    static long acceptMv(IGregTechTileEntity tile, ForgeDirection face) {
         return tile.getEUCapacity() - tile.getStoredEU() < 128 ? 0 : 128 * tile.injectEnergyUnits(face, 128, 1);
     }
 
@@ -449,6 +449,10 @@ public class VaporOutletTests {
     }
 
     static CondensingPlant placeCondensingPlant(GameTestHelper h) {
+        return placeCondensingPlant(h, false);
+    }
+
+    private static CondensingPlant placeCondensingPlant(GameTestHelper h, boolean feedPumpPort) {
         var site = RemoteMachineSite.at(h, "source");
         var loop = placeReturnLoop(h, site, 4);
         var plant = loop.plant();
@@ -472,6 +476,12 @@ public class VaporOutletTests {
             var next = (MTEIntegratedFluidPipe) site.place(0, 0, z, 5770, ForgeDirection.NORTH).getMetaTileEntity();
             h.assertTrue(drumPipe.connect(ForgeDirection.SOUTH) > 0, "Boiler header connected");
             for (var side : new ForgeDirection[] { ForgeDirection.UP, ForgeDirection.DOWN, ForgeDirection.EAST, ForgeDirection.WEST }) {
+                if (feedPumpPort && z == 4 && side == ForgeDirection.UP) {
+                    var port = (MTEIntegratedFluidPipe) site.place(0, 1, z, 5770, ForgeDirection.DOWN).getMetaTileEntity();
+                    heaters.add(site.place(-1, 1, z, 5776, ForgeDirection.WEST));
+                    h.assertTrue(next.connect(side) > 0 && port.connect(ForgeDirection.WEST) > 0, "Boiler feed port and relocated heater");
+                    continue;
+                }
                 heaters.add(site.place(side.offsetX, side.offsetY, z, 5776, side));
                 h.assertTrue(next.connect(side) > 0, "Heating surface connected");
             }
@@ -508,6 +518,117 @@ public class VaporOutletTests {
         return new CondensingPlant(loop, heaters, coolant);
     }
 
+    record FeedwaterPlant(CondensingPlant plant, IGregTechTileEntity feedPump, IGregTechTileEntity power,
+        MTEIntegratedFluidInputHatch inlet, MTEIntegratedFluidOutputHatch outlet, MTEIntegratedFluidPipe pocket,
+        MTEIntegratedFluidPipe exhaustTap, IGregTechTileEntity recuperator) {
+        void isolateReturn(GameTestHelper h) {
+            pocket.disconnect(ForgeDirection.DOWN);
+            for (var tile : new IGregTechTileEntity[] {plant.loop().pump(), feedPump}) {
+                var pump = (MTEIntegratedFluidLiquidPump)tile.getMetaTileEntity();
+                h.assertTrue(pump.checkStructure(true, tile), "Four-hatch condensate pump formed");
+                pump.fixAllIssues();
+                pump.setMode(2);
+                pump.setTarget(2);
+            }
+        }
+
+        void checkRoutes(GameTestHelper h) {
+            var loop = plant.loop();
+            var f = pocket.getNetwork();
+            h.assertTrue(f != null && f == inlet.getNetwork() && f == loop.delivery().getNetwork()
+                && f != outlet.getNetwork() && outlet.getNetwork() == loop.plant().feed().getNetwork()
+                && exhaustTap.getNetwork() == loop.suction().getNetwork() && f != exhaustTap.getNetwork()
+                && f != plant.coolant().getNetwork(), "Feedwater isolated between two pumps");
+        }
+    }
+
+    static FeedwaterPlant placeFeedwaterPlant(GameTestHelper h) {
+        var site = RemoteMachineSite.at(h, "source");
+        var plant = placeCondensingPlant(h, true);
+        HeatPumpTests.placeSteelCasings(site.world(), site.x(), site.y() + 3, site.z() + 3);
+        var feedPump = site.place(0, 3, 3, 5779, ForgeDirection.NORTH);
+        site.assignOwner(feedPump);
+        var power = site.place(-1, 3, 3, 42, ForgeDirection.NORTH);
+        site.place(1, 3, 3, 15497, ForgeDirection.NORTH);
+        var inlet = (MTEIntegratedFluidInputHatch)site.place(1, 2, 3, 5771, ForgeDirection.DOWN).getMetaTileEntity();
+        var outlet = (MTEIntegratedFluidOutputHatch)site.place(0, 2, 4, 5772, ForgeDirection.DOWN).getMetaTileEntity();
+        var inletPipe = (MTEIntegratedFluidPipe)site.place(1, 1, 3, 5770, ForgeDirection.UP).getMetaTileEntity();
+        var pocket = (MTEIntegratedFluidPipe)site.tile(1, 1, 2).getMetaTileEntity();
+        var drumPort = (MTEIntegratedFluidPipe)site.tile(0, 1, 4).getMetaTileEntity();
+        h.assertTrue(inletPipe.connect(ForgeDirection.UP) > 0 && pocket.connect(ForgeDirection.SOUTH) > 0
+            && drumPort.connect(ForgeDirection.UP) > 0, "In-line feed pump plumbed");
+        var exhaustTap = (MTEIntegratedFluidPipe)site.place(1, 1, 0, 5770, ForgeDirection.EAST).getMetaTileEntity();
+        var recuperator = site.place(1, 1, 1, 5775, ForgeDirection.NORTH);
+        h.assertTrue(exhaustTap.connect(ForgeDirection.EAST) > 0 && exhaustTap.connect(ForgeDirection.SOUTH) > 0,
+            "Exhaust side of recuperator connected");
+        pocket.disconnect(ForgeDirection.NORTH);
+        return new FeedwaterPlant(plant, feedPump, power, inlet, outlet, pocket, exhaustTap, recuperator);
+    }
+
+    @GameTest(template = "condensing_plant", timeoutTicks = 24000)
+    public static void preheatReturnedCondensateBeforeBoiler(GameTestHelper h) {
+        var fixture = placeFeedwaterPlant(h);
+        var plant = fixture.plant();
+        var loop = plant.loop();
+        var rig = loop.plant().rig();
+        var inlet = fixture.inlet();
+        var outlet = fixture.outlet();
+        var pocket = fixture.pocket();
+        var exhaustTap = fixture.exhaustTap();
+        var feedPump = fixture.feedPump();
+        var power = fixture.power();
+        var meter = new AmbientTests.AmbientMeter(h, inlet::getNetwork);
+        class Reading {
+            boolean running;
+            long heat, collected, pumpEu, load;
+            int ticks;
+            void tick() {
+                if (!running) return;
+                plant.powerBoiler();
+                acceptMv(loop.power(), ForgeDirection.NORTH);
+                pumpEu += acceptMv(power, ForgeDirection.NORTH);
+                long packet = rig.load().getStoredEU();
+                if (packet > 0 && rig.load().decreaseStoredEnergyUnits(packet, false)) load += packet;
+                if (++ticks % 1000 == 0) h.recordDiagnostic("Preheater t=" + ticks + ", collected=" + pocket.getNetwork().getAmountQ()
+                    + " microkg, feed=" + pocket.getNetwork().getTemperature() + " K, exhaust=" + exhaustTap.getNetwork().getTemperature()
+                    + " K, exhaust mass=" + exhaustTap.getNetwork().getAmountQ() + ", load=" + load + " EU");
+            }
+        }
+        var read = new Reading();
+        h.onEachTick("power the closed condensate installation", read::tick);
+        h.startSequence().thenWaitUntil(() -> plant.ready(h)).thenExecute(() -> {
+            fixture.isolateReturn(h);
+            feedPump.disableWorking();
+        }).thenWaitUntil(() -> fixture.checkRoutes(h)).thenExecute(() -> {
+            h.assertEquals(0L, pocket.getNetwork().getAmountQ(), "No priming water in preheater");
+            plant.fill(h);
+            read.running = true;
+        }).thenWaitUntil(() -> h.assertTrue(pocket.getNetwork().getAmountQ() >= 2_000_000L && read.load > 0,
+            "Two kg of actual returned condensate")).thenExecute(() -> {
+                loop.pump().disableWorking();
+                read.collected = pocket.getNetwork().getAmountQ();
+                read.heat = meter.withoutAmbient(pocket.getNetwork());
+            }).thenIdle(40).thenExecute(() ->
+                h.assertEquals(read.heat, meter.withoutAmbient(pocket.getNetwork()), "No preheat without contact"))
+            .thenWaitUntil(() -> h.assertTrue(exhaustTap.getNetwork().getTemperature() > pocket.getNetwork().getTemperature() + 1,
+                "Actual exhaust hotter than retained condensate")).thenExecute(() ->
+                h.assertTrue(pocket.connect(ForgeDirection.NORTH) > 0, "Connect passive preheater"))
+            .thenWaitUntil(() -> h.assertTrue(meter.withoutAmbient(pocket.getNetwork()) - read.heat > 1_000_000_000L,
+                "Feedwater took over 1000 EU from exhaust")).thenExecute(() -> {
+                    h.assertEquals(read.collected, pocket.getNetwork().getAmountQ(), "Heat crossed without mass");
+                    h.recordDiagnostic("Preheated " + read.collected + " microkg of returned condensate by "
+                        + (meter.withoutAmbient(pocket.getNetwork()) - read.heat) + " microEU before pumping to boiler");
+                    feedPump.enableWorking();
+                }).thenWaitUntil(() -> h.assertTrue(read.collected - pocket.getNetwork().getAmountQ() >= 1_000_000L,
+                    "A whole warm liquid portion delivered to boiler")).thenExecute(() -> {
+                        h.assertTrue(read.pumpEu > power.getStoredEU(), "Feed pump paid for delivery");
+                        h.assertEquals(16_000_000L, pocket.getNetwork().getAmountQ() + outlet.getNetwork().getAmountQ()
+                            + rig.steam().hot().getNetwork().getAmountQ() + exhaustTap.getNetwork().getAmountQ(),
+                            "All working water accounted for after return");
+                        h.assertEquals(1_200_000_000L, plant.coolant().getNetwork().getAmountQ(), "Independent coolant mass");
+                    }).thenSucceed();
+    }
+
     @GameTest(template = "condensing_plant", timeoutTicks = 9900)
     public static void coldPlantReturnsItsOwnCondensate(GameTestHelper h) {
         var installation = placeCondensingPlant(h);
@@ -526,6 +647,11 @@ public class VaporOutletTests {
             boolean running;
             int ticks;
             long initial, sinkInitial, heat, pump, load, firstReturnWork, previousExhaust, returned;
+            long disconnectedAtLoad, disconnectedAtShaft, reconnectedAtShaft;
+
+            long boilerWork() {
+                return heat - installation.heaters().stream().mapToLong(IGregTechTileEntity::getStoredEU).sum();
+            }
             void tick() {
                 if (!running) return;
                 heat += installation.powerBoiler();
@@ -539,7 +665,8 @@ public class VaporOutletTests {
                     if (firstReturnWork == 0) {
                         firstReturnWork = rig.shaftWork(load);
                         h.recordDiagnostic("First condensate return: t=" + ticks + ", net exhaust decrease=" + loss
-                            + " microkg, pump=" + (pump - loop.power().getStoredEU()) + " EU, shaft=" + firstReturnWork);
+                            + " microkg, boiler=" + boilerWork() + " EU, pump=" + (pump - loop.power().getStoredEU())
+                            + " EU, shaft=" + firstReturnWork + " EU, load=" + load + " EU");
                     }
                 }
                 previousExhaust = out.getAmountQ();
@@ -555,6 +682,8 @@ public class VaporOutletTests {
             var pump = (MTEIntegratedFluidLiquidPump)loop.pump().getMetaTileEntity();
             pump.setMode(2);
             pump.setTarget(2);
+            for (var net : new IntegratedFluidNetwork[] { plant.feed().getNetwork(), rig.steam().hot().getNetwork(),
+                loop.suction().getNetwork(), coolant.getNetwork() }) h.assertEquals(0L, net.getAmountQ(), "Empty before commissioning");
             installation.fill(h);
             meter.initial = retained.getAsLong();
             meter.sinkInitial = sink.withoutAmbient(coolant.getNetwork());
@@ -563,8 +692,21 @@ public class VaporOutletTests {
             && rig.shaftWork(meter.load) > meter.firstReturnWork && meter.load > meter.firstReturnWork,
             "Fresh condensate returned and the load received electricity from a subsequent stroke"))
             .thenExecute(() -> {
+                meter.disconnectedAtLoad = meter.load;
+                meter.disconnectedAtShaft = rig.shaftWork(meter.load);
+                rig.load().setFrontFacing(ForgeDirection.SOUTH);
+            }).thenIdle(60).thenWaitUntil(() -> {
+                h.assertEquals(meter.disconnectedAtLoad, meter.load, "Isolated GT load receives no packets");
+                h.assertTrue(rig.shaftWork(meter.load) > meter.disconnectedAtShaft && rig.dynamo().getStoredEU() >= 2048,
+                    "A subsequent expansion filled the dynamo while disconnected");
+            }).thenExecute(() -> {
+                meter.reconnectedAtShaft = rig.shaftWork(meter.load);
+                rig.load().setFrontFacing(ForgeDirection.NORTH);
+            }).thenWaitUntil(() -> h.assertTrue(meter.load > meter.reconnectedAtShaft,
+                "Restored EV load received more energy than existed at reconnection"))
+            .thenExecute(() -> {
                 meter.running = false;
-                long heating = meter.heat - installation.heaters().stream().mapToLong(IGregTechTileEntity::getStoredEU).sum();
+                long heating = meter.boilerWork();
                 long pumping = meter.pump - loop.power().getStoredEU();
                 long shaft = rig.shaftWork(meter.load);
                 long sinkGain = sink.withoutAmbient(coolant.getNetwork()) - meter.sinkInitial;
@@ -575,6 +717,9 @@ public class VaporOutletTests {
                 h.assertEquals(meter.initial + (heating + pumping - shaft) * 1_000_000L, retained.getAsLong(), "All four chamber ledgers balance");
                 h.recordDiagnostic("Cold autonomous loop: ticks=" + meter.ticks + ", net returned microkg=" + meter.returned + ", boiler EU="
                     + heating + ", pump EU=" + pumping + ", shaft EU=" + shaft + ", load EU=" + meter.load + ", heat sink microEU=" + sinkGain);
+                h.recordDiagnostic("Load isolation: delivered before disconnection=" + meter.disconnectedAtLoad
+                    + " EU, shaft at reconnection=" + meter.reconnectedAtShaft + " EU, delivered after restart="
+                    + (meter.load - meter.disconnectedAtLoad) + " EU");
             }).thenSucceed();
     }
 

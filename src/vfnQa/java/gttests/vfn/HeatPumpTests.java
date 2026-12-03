@@ -1,6 +1,8 @@
 package gttests.vfn;
 
 import java.math.BigDecimal;
+import java.util.Objects;
+import java.util.stream.Stream;
 
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.world.World;
@@ -20,6 +22,7 @@ import gregtech.api.metatileentity.implementations.integratedfluid.MTEIntegrated
 import gregtech.api.metatileentity.implementations.integratedfluid.state.IFNCanonicalState;
 import gregtech.api.metatileentity.implementations.integratedfluid.thermodynamics.ClosedFluidChamber;
 import gregtech.api.metatileentity.implementations.integratedfluid.thermodynamics.PureFluid;
+import gregtech.api.recipe.check.SimpleCheckRecipeResult;
 import gregtech.common.tileentities.machines.multi.HeatPumpMode;
 import gregtech.common.tileentities.machines.multi.MTEHeatPump;
 
@@ -603,14 +606,50 @@ public class HeatPumpTests {
             }).thenSucceed();
     }
 
-    record ColoredRig(Rig red, MTEIntegratedFluidInputHatch blueInput, MTEIntegratedFluidOutputHatch blueOutput) {}
+    record ColoredRig(Rig red, MTEIntegratedFluidInputHatch blueInput, MTEIntegratedFluidOutputHatch blueOutput) {
+        private static final long RED_MASS = 10_000_000L;
+        private static final long BLUE_MASS = 6_000_000L;
+
+        void requireReady(GameTestHelper helper) {
+            var networks = Stream.of(red.input().getNetwork(), red.output().getNetwork(),
+                blueInput.getNetwork(), blueOutput.getNetwork());
+            helper.assertEquals(4L, networks.filter(Objects::nonNull).distinct().count(), "Four separate live VFN circuits");
+        }
+
+        void start(GameTestHelper helper) {
+            var pump = red.pump();
+            var tile = pump.getBaseMetaTileEntity();
+            pump.setHeatExchangerMode(true);
+            pump.setConfiguringHotStream(false);
+            pump.setFluidAmountPerOperation(100);
+            pump.setOperatingMode(HeatPumpMode.TARGET_ENERGY);
+            pump.setTargetEnergy(128);
+            helper.assertTrue(pump.checkStructure(true, tile) && pump.hasValidHeatExchangerHatches(), "Four-port pump formed");
+            red.input().getNetwork().replaceCanonicalState(IFNCanonicalState.fromRaw("water", RED_MASS, 10_423_434_875_000L));
+            pump.fixAllIssues();
+            tile.enableWorking();
+        }
+
+        void feedBlue() {
+            blueInput.getNetwork().replaceCanonicalState(IFNCanonicalState.fromRaw("water", BLUE_MASS, 6_254_060_925_000L));
+        }
+
+        void requirePairedDelivery(GameTestHelper helper) {
+            helper.assertTrue(red.output().getNetwork().getAmountQ() > 0 && blueOutput.getNetwork().getAmountQ() > 0,
+                "Both receivers gain mass in the same transfer step");
+            helper.assertEquals(RED_MASS, red.input().getNetwork().getAmountQ() + red.output().getNetwork().getAmountQ(),
+                "Red feed loss equals red delivery");
+            helper.assertEquals(BLUE_MASS, blueInput.getNetwork().getAmountQ() + blueOutput.getNetwork().getAmountQ(),
+                "Blue feed loss equals blue delivery");
+        }
+    }
 
     static ColoredRig coloredRig(GameTestHelper helper) {
         return coloredRig(helper, (short) 42);
     }
 
-    private static ColoredRig coloredRig(GameTestHelper helper, short energyHatch) {
-        var red = place(helper, energyHatch);
+    static ColoredRig coloredRig(GameTestHelper helper, short energyHatchId) {
+        var red = place(helper, energyHatchId);
         var blueOutput = addBlueOutlet(helper, red);
         var p = helper.absolute("controller");
         var tile = InjectorTests.placeAt(helper.getWorld(), p.x() - 1, p.y() + 1, p.z() + 1, (short) 5771, ForgeDirection.UP);
@@ -619,203 +658,96 @@ public class HeatPumpTests {
         return new ColoredRig(red, (MTEIntegratedFluidInputHatch) tile.getMetaTileEntity(), blueOutput);
     }
 
-    record LimitedExchanger(ColoredRig ports) {
-        private static final long CHARGE = 450_000, RECEIVER = 1_000_000;
-
-        void start(GameTestHelper helper) {
-            var rig = ports.red();
-            var pump = rig.pump();
-            var tile = pump.getBaseMetaTileEntity();
-            pump.setHeatExchangerMode(true);
-            pump.setConfiguringHotStream(false);
-            pump.setTargetTemperatureDelta(480);
-            helper.assertTrue(pump.checkStructure(true, tile) && pump.hasValidHeatExchangerHatches(), "Four-port pump formed");
-            pump.fixAllIssues();
-            // Resume a cooling stroke with the hot side already near its calibrated ceiling
-            var saved = rig.inventory();
-            saved.setBoolean("pumpBatchActive", true);
-            saved.setBoolean("pumpExchanger", true);
-            saved.setBoolean("pumpBluePrimary", true);
-            saved.setDouble("pumpBatchTargetK", 480);
-            saved.setString("pumpSubstance", "water");
-            saved.setLong("pumpMicroKg", CHARGE);
-            saved.setLong("pumpMicroEu", vaporEnergy(CHARGE, 495));
-            saved.setString("pumpPartnerSubstance", "water");
-            saved.setLong("pumpPartnerMicroKg", CHARGE);
-            saved.setLong("pumpPartnerMicroEu", vaporEnergy(CHARGE, 997));
-            pump.loadNBTData(saved);
-            var primed = IFNCanonicalState.fromRaw("water", RECEIVER, vaporEnergy(RECEIVER, 450));
-            rig.output().getNetwork().replaceCanonicalState(primed);
-            ports.blueOutput().getNetwork().replaceCanonicalState(primed);
-            tile.enableWorking();
-        }
-
-        void supply(GameTestHelper helper) {
-            helper.assertEquals(524288L, WaterLineTests.feedUV(ports.red().supply()), "The energy hatch accepted one UV packet");
-        }
-
-        private static long vaporEnergy(long microKg, double kelvin) {
-            return Math.round(microKg * (2_257_000 + 2010 * (kelvin - 373.15) - 461.5 * kelvin));
-        }
-
-        void requireBlocked(GameTestHelper helper) {
-            var rig = ports.red();
-            helper.assertEquals(gregtech.api.recipe.check.SimpleCheckRecipeResult.ofFailure("vfn_paired_temperature_limit"),
-                rig.pump().getCheckRecipeResult(), "Unreachable target shown on the terminal");
-            helper.assertEquals(RECEIVER, rig.output().getNetwork().getAmountQ(), "Red has not discharged");
-            helper.assertEquals(RECEIVER, ports.blueOutput().getNetwork().getAmountQ(), "Blue has not discharged");
-            long paid = 524288 - rig.supply().getStoredEU();
-            helper.assertTrue(paid > 0 && paid < 524288, "Paid heat moved and power is still available");
-            var held = rig.inventory();
-            helper.assertEquals(vaporEnergy(CHARGE, 495) + vaporEnergy(CHARGE, 997) + paid * 1_000_000,
-                held.getLong("pumpMicroEu") + held.getLong("pumpPartnerMicroEu"), "Electrical debit balances both streams");
-        }
-
-        void reviseTarget(GameTestHelper helper) {
-            var pump = ports.red().pump();
-            pump.setConfiguringHotStream(true);
-            pump.setUniversalValue(499);
-            helper.assertTrue(ports.red().inventory().getBoolean("pumpTemperatureBlocked"), "Editing red cannot release blue");
-            pump.setConfiguringHotStream(false);
-            pump.setUniversalValue(499);
-        }
-
-        void requireDelivered(GameTestHelper helper, long retainedEu) {
-            var rig = ports.red();
-            var held = rig.inventory();
-            long red = rig.output().getNetwork().getAmountQ() - RECEIVER, blue = ports.blueOutput().getNetwork().getAmountQ() - RECEIVER;
-            helper.assertTrue(red > 0 && blue > 0, "Both original charges reached their own outlets");
-            helper.assertEquals(CHARGE, red + held.getLong("pumpPartnerMicroKg"), "Red retained its mass");
-            helper.assertEquals(CHARGE, blue + held.getLong("pumpMicroKg"), "Blue retained its mass");
-            helper.assertEquals(retainedEu, rig.supply().getStoredEU(), "Releasing already cold enough water did not bill again");
-        }
-    }
-
-    static LimitedExchanger limitedExchanger(GameTestHelper helper) {
-        return new LimitedExchanger(coloredRig(helper, (short) 48));
+    @GameTest(template = "radiator", timeoutTicks = 1000)
+    public static void exchangerWaitsForForwardHeadOnBothStreams(GameTestHelper helper) {
+        var line = coloredRig(helper);
+        var rig = line.red();
+        long blockedMass = 10_000_000L;
+        helper.startSequence().thenWaitUntil(() -> {
+            line.requireReady(helper);
+            helper.assertEquals(1L, rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 1), "One MV packet available");
+        }).thenExecute(() -> {
+            line.start(helper);
+            line.feedBlue();
+            line.blueOutput().getNetwork().replaceCanonicalState(
+                IFNCanonicalState.fromRaw("water", blockedMass, 22_037_935_000_000L));
+        }).thenWaitUntil(() -> helper.assertEquals(SimpleCheckRecipeResult.ofFailure("vfn_blue_outlet_head"),
+            rig.pump().getCheckRecipeResult(), "The terminal identifies the outlet with backpressure")).thenIdle(60).thenExecute(() -> {
+            helper.assertTrue(rig.input().getNetwork().getPressure() > rig.output().getNetwork().getPressure(),
+                "Red has forward head");
+            helper.assertTrue(line.blueInput().getNetwork().getPressure() < line.blueOutput().getNetwork().getPressure(),
+                "Blue receiver still opposes flow");
+            helper.assertEquals(ColoredRig.RED_MASS, rig.input().getNetwork().getAmountQ(), "Red feed stayed in the inlet");
+            helper.assertEquals(ColoredRig.BLUE_MASS, line.blueInput().getNetwork().getAmountQ(), "Blue feed stayed in the inlet");
+            helper.assertEquals(0L, rig.output().getNetwork().getAmountQ(), "Red cannot flow on its own");
+            helper.assertEquals(blockedMass, line.blueOutput().getNetwork().getAmountQ(), "Blue receiver did not backflow");
+            helper.assertEquals(128L, rig.supply().getStoredEU(), "Backpressure did not bill for work");
+            line.blueOutput().getNetwork().clearFluid();
+        }).thenWaitUntil(() -> line.requirePairedDelivery(helper)).thenSucceed();
     }
 
     @GameTest(template = "radiator", timeoutTicks = 1000)
-    public static void temperatureLimitedChargeResumesAtRevisedTarget(GameTestHelper helper) {
-        var line = limitedExchanger(helper);
-        long[] retained = new long[1];
-        helper.startSequence().thenIdle(20).thenExecute(() -> line.start(helper))
-            .thenWaitUntil(() -> line.supply(helper)).thenWaitUntil(() -> line.requireBlocked(helper))
-            .thenExecute(() -> retained[0] = line.ports().red().supply().getStoredEU())
-            .thenIdle(100).thenExecute(() -> {
-                helper.assertEquals(retained[0], line.ports().red().supply().getStoredEU(), "A parked batch stays paid");
-                line.reviseTarget(helper);
-            }).thenWaitUntil(() -> line.requireDelivered(helper, retained[0])).thenSucceed();
-    }
-
-    @GameTest(template = "radiator", timeoutTicks = 1400)
-    public static void exchangerBillsWorkWithoutCrossingMass(GameTestHelper helper) {
+    public static void exchangerMovesBothStreamsOnTheFirstPaidStep(GameTestHelper helper) {
         var line = coloredRig(helper);
         var rig = line.red();
-        boolean[] power = { false };
-        long[] amounts = new long[2], energy = new long[2];
-        helper.onEachTick("power both streams", () -> {
-            if (power[0]) rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 2);
-        });
-        helper.startSequence().thenIdle(20).thenExecute(() -> {
-            rig.charge(helper, 350);
-            rig.pump().setHeatExchangerMode(true);
-            rig.pump().setConfiguringHotStream(false);
-            rig.pump().setOperatingMode(HeatPumpMode.TARGET_COP);
-            rig.pump().setTargetCOP(4);
-            helper.assertTrue(rig.pump().hasValidHeatExchangerHatches(), "Four colored hatches form the exchanger");
-        }).thenIdle(150).thenExecute(() -> {
-            helper.assertEquals(10_000_000L, rig.input().getNetwork().getAmountQ(), "An empty blue inlet cannot consume red feed");
-            line.blueInput().getNetwork().replaceCanonicalState(IFNCanonicalState.fromRaw("water", 6_000_000, 6_254_060_925_000L));
-            line.blueOutput().getNetwork().replaceCanonicalState(IFNCanonicalState.fromRaw("water", 10_000_000, 22_037_935_000_000L));
-        }).thenWaitUntil(() -> helper.assertTrue(line.blueInput().getNetwork().getAmountQ() < 6_000_000, "Both charges admitted"))
-            .thenExecute(() -> {
-                var saved = rig.inventory();
-                amounts[0] = 10_000_000L - rig.input().getNetwork().getAmountQ();
-                amounts[1] = 6_000_000L - line.blueInput().getNetwork().getAmountQ();
-                helper.assertTrue(amounts[0] > amounts[1] && amounts[1] > 0, "Equal inlet liters contain different masses");
-                helper.assertEquals(amounts[1], saved.getLong("pumpMicroKg"), "Blue is the controlled charge");
-                helper.assertEquals(amounts[0], saved.getLong("pumpPartnerMicroKg"), "Red stays in its own chamber");
-                energy[0] = saved.getLong("pumpMicroEu");
-                energy[1] = saved.getLong("pumpPartnerMicroEu");
-                rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 1);
-            }).thenWaitUntil(() -> helper.assertTrue(rig.inventory().getLong("pumpMicroEu") < energy[0], "Cooling removed heat from blue"))
-            .thenExecute(() -> {
-                var saved = rig.inventory();
-                helper.assertTrue(saved.getLong("pumpPartnerMicroEu") > energy[1], "Heat was delivered to red");
-                helper.assertEquals(128_000_000L, saved.getLong("pumpMicroEu") - energy[0] + saved.getLong("pumpPartnerMicroEu") - energy[1],
-                    "Only paid electricity increases combined energy");
-                rig.pump().setConfiguringHotStream(true);
-                power[0] = true;
-            }).thenWaitUntil(() -> helper.assertTrue(rig.output().getNetwork().getAmountQ() > 0, "Unblocked red outlet receives its own stream"))
-            .thenIdle(40).thenExecute(() -> {
-                var saved = rig.inventory();
-                helper.assertEquals(amounts[0], rig.output().getNetwork().getAmountQ() + saved.getLong("pumpPartnerMicroKg"), "Red ledger closes");
-                helper.assertEquals(amounts[1], saved.getLong("pumpMicroKg"), "Blue remains inside under backpressure");
-                helper.assertTrue(Math.abs(rig.pump().getCOP() - 4) < 0.01, "Active batch kept blue COP 4 despite changing the controls");
-                energy[0] = saved.getLong("pumpMicroEu");
-                line.blueInput().getNetwork().freeze("Isolate feed while the sub-portion heel settles");
-                line.blueOutput().getNetwork().replaceCanonicalState(IFNCanonicalState.empty());
-            }).thenWaitUntil(() -> helper.assertTrue(!rig.inventory().getBoolean("pumpBatchActive"), "Open outlet releases the cycle without a fractional delivery"))
-            .thenExecute(() -> {
-                var held = rig.inventory();
-                helper.assertEquals(0L, line.blueOutput().getNetwork().getAmountQ(), "Sub-portion mass did not leave the machine");
-                helper.assertEquals(amounts[1], held.getLong("pumpMicroKg"), "Blue mass stays in the blue chamber");
-                helper.assertEquals(energy[0], held.getLong("pumpMicroEu"), "Completing the stroke cannot reset the blue energy");
-                rig.pump().setFluidAmountPerOperation(1000);
-                rig.pump().setOperatingMode(HeatPumpMode.TARGET_ENERGY);
-                rig.pump().setTargetEnergy(32);
-                line.blueInput().getNetwork().clearFrozen();
-            }).thenWaitUntil(() -> helper.assertTrue(line.blueOutput().getNetwork().getAmountQ() > 0,
-                "A later batch delivers a whole portion through the blue outlet"))
-            .thenExecute(() -> {
-                var saved = rig.inventory();
-                long primary = saved.getLong("pumpMicroKg"), partner = saved.getLong("pumpPartnerMicroKg");
-                boolean bluePrimary = saved.getBoolean("pumpBluePrimary");
-                helper.assertEquals(10_000_000L, rig.input().getNetwork().getAmountQ() + rig.output().getNetwork().getAmountQ()
-                    + (bluePrimary ? partner : primary), "No mixing after changing the controlled side");
-                helper.assertEquals(6_000_000L, line.blueInput().getNetwork().getAmountQ() + line.blueOutput().getNetwork().getAmountQ()
-                    + (bluePrimary ? primary : partner), "Blue mass survives independent discharge");
+        var redFeed = new AmbientTests.AmbientMeter(helper, rig.input()::getNetwork);
+        var redReceiver = new AmbientTests.AmbientMeter(helper, rig.output()::getNetwork);
+        var blueFeed = new AmbientTests.AmbientMeter(helper, line.blueInput()::getNetwork);
+        var blueReceiver = new AmbientTests.AmbientMeter(helper, line.blueOutput()::getNetwork);
+        long[] initialRed = new long[1], initialBlue = new long[1];
+        helper.startSequence().thenWaitUntil(() -> {
+            line.requireReady(helper);
+            helper.assertEquals(1L, rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 1), "One MV packet available");
+        }).thenExecute(() -> {
+            line.start(helper);
+            line.feedBlue();
+            initialRed[0] = redFeed.withoutAmbient(rig.input().getNetwork()) + redReceiver.withoutAmbient(rig.output().getNetwork());
+            initialBlue[0] = blueFeed.withoutAmbient(line.blueInput().getNetwork())
+                + blueReceiver.withoutAmbient(line.blueOutput().getNetwork());
+        }).thenWaitUntil(() -> helper.assertTrue(rig.supply().getStoredEU() < 128
+            || rig.input().getNetwork().getAmountQ() != ColoredRig.RED_MASS
+            || line.blueInput().getNetwork().getAmountQ() != ColoredRig.BLUE_MASS
+            || rig.output().getNetwork().getAmountQ() != 0 || line.blueOutput().getNetwork().getAmountQ() != 0,
+            "The first change to either circuit or the energy hatch")).thenExecute(() -> {
+                line.requirePairedDelivery(helper);
+                long paid = 128 - rig.supply().getStoredEU();
+                helper.assertTrue(paid > 0, "Both deliveries used electrical work");
+                long redGain = redFeed.withoutAmbient(rig.input().getNetwork())
+                    + redReceiver.withoutAmbient(rig.output().getNetwork()) - initialRed[0];
+                long blueGain = blueFeed.withoutAmbient(line.blueInput().getNetwork())
+                    + blueReceiver.withoutAmbient(line.blueOutput().getNetwork()) - initialBlue[0];
+                helper.assertTrue(redGain > 0 && blueGain < 0, "Red gained heat removed from blue");
+                helper.assertEquals(paid * 1_000_000L, redGain + blueGain, "Both circuits account for exactly the paid work");
             }).thenSucceed();
     }
 
-    @GameTest(template = "radiator", timeoutTicks = 1100)
-    public static void exchangerSwitchesControlWithoutSwappingHeels(GameTestHelper helper) {
+    @GameTest(template = "radiator", timeoutTicks = 1000)
+    public static void exchangerDoesNotDeliverStoredFluidAfterLossOfFeed(GameTestHelper helper) {
         var line = coloredRig(helper);
         var rig = line.red();
-        boolean[] enabled = { false };
-        long[] delivered = { 0 };
-        helper.onEachTick("feed the energy hatch", () -> {
-            if (!enabled[0]) return;
-            long before = rig.supply().getStoredEU();
-            rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 1);
-            delivered[0] += rig.supply().getStoredEU() - before;
+        boolean[] powered = { false };
+        long[] redRemaining = new long[1];
+        helper.onEachTick("power the exchanger even when feed is interrupted", () -> {
+            if (powered[0]) rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 1);
         });
-        helper.startSequence().thenIdle(20).thenExecute(() -> {
-            rig.charge(helper, 310);
-            rig.pump().setHeatExchangerMode(true);
-            rig.pump().setConfiguringHotStream(false);
-            rig.pump().setOperatingMode(HeatPumpMode.TARGET_ENERGY);
-            rig.pump().setTargetEnergy(128);
-            line.blueInput().getNetwork().replaceCanonicalState(IFNCanonicalState.fromRaw("water", 6_000_000, 6_254_060_925_000L));
-            enabled[0] = true;
-        }).thenWaitUntil(() -> helper.assertTrue(rig.pump().getTotalEnergyCost() == 128, "First blue-controlled tick"))
-            .thenExecute(() -> rig.pump().setConfiguringHotStream(true))
-            .thenWaitUntil(() -> helper.assertTrue(rig.output().getNetwork().getAmountQ() > 0 && line.blueOutput().getNetwork().getAmountQ() > 0,
-                "Both outlets discharged the first batch"))
-            .thenExecute(() -> {
-                helper.assertEquals(20L * 128, delivered[0] - rig.supply().getStoredEU(), "First cycle spent the configured work");
-                enabled[0] = false;
-            }).thenWaitUntil(() -> {
-                var saved = rig.inventory();
-                helper.assertTrue(saved.getBoolean("pumpBatchActive") && !saved.getBoolean("pumpBluePrimary"), "Next batch is controlled by red");
-            }).thenExecute(() -> {
-                var saved = rig.inventory();
-                helper.assertEquals(10_000_000L, rig.input().getNetwork().getAmountQ() + rig.output().getNetwork().getAmountQ()
-                    + saved.getLong("pumpMicroKg"), "Red control reused the red heel");
-                helper.assertEquals(6_000_000L, line.blueInput().getNetwork().getAmountQ() + line.blueOutput().getNetwork().getAmountQ()
-                    + saved.getLong("pumpPartnerMicroKg"), "Blue control left its mass on blue");
-            }).thenSucceed();
+        helper.startSequence().thenWaitUntil(() -> line.requireReady(helper)).thenExecute(() -> {
+            line.start(helper);
+            line.feedBlue();
+            powered[0] = true;
+        }).thenWaitUntil(() -> line.requirePairedDelivery(helper)).thenExecute(() -> {
+            line.blueInput().getNetwork().clearFluid();
+            rig.output().getNetwork().clearFluid();
+            line.blueOutput().getNetwork().clearFluid();
+            redRemaining[0] = rig.input().getNetwork().getAmountQ();
+        }).thenIdle(80).thenExecute(() -> {
+            helper.assertTrue(rig.input().getNetwork().getPressure() > rig.output().getNetwork().getPressure()
+                && rig.supply().getStoredEU() > 0, "Red still has forward head and power");
+            helper.assertEquals(redRemaining[0], rig.input().getNetwork().getAmountQ(), "Red feed stops with blue absent");
+            helper.assertEquals(0L, rig.output().getNetwork().getAmountQ(), "No delayed red delivery");
+            helper.assertEquals(0L, line.blueOutput().getNetwork().getAmountQ(), "No delayed blue delivery");
+            line.feedBlue();
+        }).thenWaitUntil(() -> helper.assertTrue(rig.output().getNetwork().getAmountQ() > 0
+            && line.blueOutput().getNetwork().getAmountQ() > 0, "Both streams resume with live feed")).thenSucceed();
     }
 
     private static ClosedFluidChamber heldChamber(NBTTagCompound saved, String prefix) {

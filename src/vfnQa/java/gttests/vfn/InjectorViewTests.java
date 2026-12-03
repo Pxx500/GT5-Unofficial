@@ -77,10 +77,12 @@ public final class InjectorViewTests {
             }).capture("matched-radiators-copper-fin").succeed();
     }
 
-    @GameTest(template = "return_plant", timeoutTicks = 650)
+    @GameTest(template = "return_plant", timeoutTicks = 3600)
     public static void inspectCondensateReturnPlant(GameTestHelper h) {
         var loop = VaporOutletTests.placeReturnLoop(h);
         var rig = loop.plant().rig();
+        var pumpPos = loop.pump().getCoords();
+        var turbinePos = rig.turbine().getCoords();
         var p = h.absolute("source");
         var player = (EntityPlayerMP) h.getWorld().playerEntities.get(0);
         boolean[] started = new boolean[1];
@@ -91,13 +93,54 @@ public final class InjectorViewTests {
                 started[0] = true;
                 h.getWorld().setBlock(p.x() + 5, p.y() + 1, p.z() - 3, net.minecraft.init.Blocks.stonebrick);
                 player.playerNetServerHandler.setPlayerLocation(p.x() + 5.5, p.y() + 2, p.z() - 2.5, 49, 17);
-            }).withinTicks(360).awaitServer("steam delivered electrical work", () -> h.assertTrue(rig.load().getStoredEU() >= 128, "MV load powered"))
+            }).withinTicks(3200).awaitServer("steam delivered electrical work", () ->
+                h.assertTrue(rig.load().getStoredEU() >= 512, "First HV packet received; inlet pressure "
+                    + rig.steam().hot().getNetwork().getPressurePa() + " Pa, load " + rig.load().getStoredEU() + " EU"))
             .awaitClient("pump and turbine rendered in the same installation", c -> {
                 var world = Minecraft.getMinecraft().theWorld;
-                if (!(world.getTileEntity(p.x()+1, p.y()+3, p.z()) instanceof IGregTechTileEntity pump) || pump.getMetaTileID() != 5779
-                    || !(world.getTileEntity(p.x()+1, p.y(), p.z()) instanceof IGregTechTileEntity turbine) || turbine.getMetaTileID() != 5777)
+                if (!(world.getTileEntity(pumpPos.posX, pumpPos.posY, pumpPos.posZ) instanceof IGregTechTileEntity pump) || pump.getMetaTileID() != 5779
+                    || !(world.getTileEntity(turbinePos.posX, turbinePos.posY, turbinePos.posZ) instanceof IGregTechTileEntity turbine) || turbine.getMetaTileID() != 5777)
                     throw new AssertionError("Waiting for both controllers");
             }).capture("steam-plant-return-pump").succeed();
+    }
+
+    @GameTest(template = "water_line", timeoutTicks = 5000)
+    public static void inspectClosedChiller(GameTestHelper h) {
+        observeClosedChiller(h);
+        RefrigerationTests.chillerCarriesPoweredWaterLoadBelowAmbient(h);
+    }
+
+    @GameTest(template = "water_line", timeoutTicks = 4000)
+    public static void inspectLoadThermostat(GameTestHelper h) {
+        observeClosedChiller(h);
+        RefrigerationTests.loadThermostatHoldsWithoutMotorWork(h);
+    }
+
+    private static void observeClosedChiller(GameTestHelper h) {
+        ClientTest.attach(h);
+        var anchor = h.absolute("controller");
+        int x = anchor.x() + 9, y = anchor.y() + 6, z = anchor.z() - 7;
+        var world = h.getWorld();
+        h.assertTrue(world.isAirBlock(x, y, z), "Free chiller observation point");
+        h.afterTest(() -> world.setBlockToAir(x, y, z));
+        world.setBlock(x, y, z, net.minecraft.init.Blocks.stonebrick);
+        ((EntityPlayerMP)world.playerEntities.get(0)).playerNetServerHandler
+            .setPlayerLocation(x + 0.5, y + 1, z + 0.5, 43, 30);
+    }
+
+    @GameTest(template = "condensing_plant", timeoutTicks = 24000)
+    public static void inspectFeedwaterPreheater(GameTestHelper h) {
+        ClientTest.attach(h);
+        var source = h.absolute("source");
+        int x = source.x() - 7, y = source.y() + 6, z = source.z() - 5;
+        var world = h.getWorld();
+        h.assertTrue(world.isAirBlock(x, y, z), "Free observation point");
+        h.afterTest(() -> world.setBlockToAir(x, y, z));
+        world.setBlock(x, y, z, net.minecraft.init.Blocks.stonebrick);
+        var player = (EntityPlayerMP)world.playerEntities.get(0);
+        player.playerNetServerHandler.setPlayerLocation(x + 0.5, y + 1, z + 0.5, -42, 29);
+        // Client teardown captures the plant after the warmed return reaches the boiler
+        VaporOutletTests.preheatReturnedCondensateBeforeBoiler(h);
     }
 
     @GameTest(template = "condensing_plant", timeoutTicks = 9900)
@@ -339,61 +382,72 @@ public final class InjectorViewTests {
     }
 
     @GameTest(template = "radiator", timeoutTicks = 1200)
-    public static void reviseTemperatureOfHeldStreams(GameTestHelper helper) {
-        var line = HeatPumpTests.limitedExchanger(helper);
-        var rig = line.ports().red();
+    public static void configureFlowThroughFromTerminal(GameTestHelper helper) {
+        var line = HeatPumpTests.coloredRig(helper);
+        var rig = line.red();
         var p = helper.absolute("controller");
         var world = helper.getWorld();
-        long[] remainingEu = new long[1];
+        int controllerId = rig.pump().getBaseMetaTileEntity().getMetaTileID();
         ClientTest.scenario(helper)
-            .awaitServer("all exchanger circuits attached", () -> helper.assertTrue(rig.output().getNetwork() != null
-                && line.ports().blueOutput().getNetwork() != null, "Both outlets ready"))
-            .server("resume cooling with both charges held", () -> {
+            .awaitServer("all exchanger circuits attached", () -> line.requireReady(helper))
+            .server("prepare the four-port controller", () -> {
                 var player = (EntityPlayerMP) world.playerEntities.get(0);
                 player.playerNetServerHandler.setPlayerLocation(p.x() + 0.5, p.y() - 1, p.z() - 2.5, 0, 0);
                 var tile = rig.pump().getBaseMetaTileEntity();
                 tile.setOwnerUuid(player.getUniqueID());
                 tile.setOwnerName(player.getCommandSenderName());
                 line.start(helper);
+                rig.pump().setOperatingMode(HeatPumpMode.TARGET_TEMPERATURE);
             })
-            .awaitServer("power is available", () -> line.supply(helper))
-            .awaitServer("cold target is unattainable", () -> line.requireBlocked(helper))
-            .server("inspect the held charge", () -> {
-                remainingEu[0] = rig.supply().getStoredEU();
-                rig.pump().onRightclick(rig.pump().getBaseMetaTileEntity(), (EntityPlayerMP) world.playerEntities.get(0));
+            .awaitClient("four-port controller resolved on the client", c -> {
+                var client = Minecraft.getMinecraft().theWorld;
+                if (client == null || !(client.getTileEntity(p.x(), p.y(), p.z()) instanceof IGregTechTileEntity tile)
+                    || tile.getMetaTileID() != controllerId || !(tile.getMetaTileEntity() instanceof MTEHeatPump))
+                    throw new AssertionError("Waiting for the four-port heat pump controller");
             })
-            .awaitClient("terminal received the failed target", c -> {
+            .server("open the four-port controller", () -> rig.pump().onRightclick(rig.pump().getBaseMetaTileEntity(),
+                (EntityPlayerMP) world.playerEntities.get(0)))
+            .awaitClient("terminal shows the cold-side temperature control", c -> {
                 var mc = Minecraft.getMinecraft();
-                if (!(mc.currentScreen instanceof com.cleanroommc.modularui.screen.GuiContainerWrapper)
+                if (!(mc.currentScreen instanceof GuiContainerWrapper)
                     || !(mc.theWorld.getTileEntity(p.x(), p.y(), p.z()) instanceof IGregTechTileEntity tile)
                     || !(tile.getMetaTileEntity() instanceof MTEHeatPump pump) || !pump.isHeatExchangerMode()
-                    || pump.isConfiguringHotStream() || pump.getUniversalValue() != 480
-                    || !pump.getCheckRecipeResult().equals(gregtech.api.recipe.check.SimpleCheckRecipeResult.ofFailure("vfn_paired_temperature_limit"))
-                    || !net.minecraft.util.StatCollector.canTranslate("GT5U.gui.text.recipe_result.vfn_paired_temperature_limit"))
-                    throw new AssertionError("Waiting for the synchronized cold-side target and thermal limit");
-            }).capture("held-cold-stream")
+                    || pump.isConfiguringHotStream() || pump.getOperatingMode() != HeatPumpMode.TARGET_TEMPERATURE)
+                    throw new AssertionError("Waiting for the cold-side terminal settings");
+            })
             .click(panelControl(null, "heatPumpSettings"))
+            .click(panelControl("hxModeSettings", "heatPumpStream"))
+            .click(panelControl("hxModeSettings", "heatPumpPowerMode"))
+            .awaitServer("the hot-side power control is selected", () -> helper.assertTrue(rig.pump().isConfiguringHotStream()
+                && rig.pump().getOperatingMode() == HeatPumpMode.TARGET_ENERGY, "Both button changes reached the server"))
+            .awaitClient("terminal reflects the selected control", c -> {
+                var tile = (IGregTechTileEntity) Minecraft.getMinecraft().theWorld.getTileEntity(p.x(), p.y(), p.z());
+                var pump = (MTEHeatPump) tile.getMetaTileEntity();
+                if (!pump.isConfiguringHotStream() || pump.getOperatingMode() != HeatPumpMode.TARGET_ENERGY
+                    || pump.getUniversalValue() != 128)
+                    throw new AssertionError("Waiting for the hot-side power setting before editing");
+            })
             .click(panelControl("hxModeSettings", "heatPumpSetpoint"))
             .key(Keyboard.KEY_END, '\0')
             .key(Keyboard.KEY_BACK, '\b').key(Keyboard.KEY_BACK, '\b').key(Keyboard.KEY_BACK, '\b')
             .key(Keyboard.KEY_BACK, '\b').key(Keyboard.KEY_BACK, '\b').key(Keyboard.KEY_BACK, '\b')
-            .key(Keyboard.KEY_4, '4').key(Keyboard.KEY_9, '9').key(Keyboard.KEY_9, '9')
+            .key(Keyboard.KEY_3, '3').key(Keyboard.KEY_2, '2')
             .key(Keyboard.KEY_RETURN, '\r')
-            .awaitServer("revised target reached server and released the charge", () -> {
-                helper.assertEquals(499, (int) rig.pump().getUniversalValue(), "Cold target updated");
-                line.requireDelivered(helper, remainingEu[0]);
-            }).awaitClient("clear the held-charge warning", c -> {
+            .awaitServer("the revised power setting reached the server", () ->
+                helper.assertEquals(32, rig.pump().getTargetEnergy(), "Power target updated"))
+            .server("provide forward head and power", () -> {
+                line.feedBlue();
+                helper.assertEquals(1L, rig.supply().injectEnergyUnits(ForgeDirection.NORTH, 128, 1), "One MV packet available");
+            })
+            .awaitServer("paid flow reaches both receivers", () -> {
+                line.requirePairedDelivery(helper);
+                helper.assertTrue(rig.supply().getStoredEU() < 128, "Flow used power at the revised setting");
+            })
+            .awaitClient("terminal reflects the revised power setting", c -> {
                 var tile = (IGregTechTileEntity) Minecraft.getMinecraft().theWorld.getTileEntity(p.x(), p.y(), p.z());
                 var pump = (MTEHeatPump) tile.getMetaTileEntity();
-                if (pump.getUniversalValue() != 499 || pump.getCheckRecipeResult().equals(
-                    gregtech.api.recipe.check.SimpleCheckRecipeResult.ofFailure("vfn_paired_temperature_limit")))
-                    throw new AssertionError("Waiting for the post-discharge terminal state");
-            }).capture("revised-exchanger-setting")
-            .click(panelControl("hxModeSettings", "heatPumpStream"))
-            .click(panelControl("hxModeSettings", "heatPumpPowerMode"))
-            .awaitServer("next charge uses the selected stream and power control", () -> helper.assertTrue(
-                rig.pump().isConfiguringHotStream() && rig.pump().getOperatingMode() == HeatPumpMode.TARGET_ENERGY,
-                "Both button changes reached the server"))
+                if (pump.getUniversalValue() != 32) throw new AssertionError("Waiting for the synchronized power target");
+            }).capture("flow-through-exchanger-settings")
             .server("close the terminal", () -> ((EntityPlayerMP) world.playerEntities.get(0)).closeScreen()).succeed();
     }
 

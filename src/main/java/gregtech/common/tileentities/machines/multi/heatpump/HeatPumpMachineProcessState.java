@@ -7,8 +7,8 @@ import net.minecraft.nbt.NBTTagCompound;
 import gregtech.api.metatileentity.implementations.integratedfluid.IFNMachineThermo;
 import gregtech.api.metatileentity.implementations.integratedfluid.IFNNetworkTransferGate;
 import gregtech.api.metatileentity.implementations.integratedfluid.IntegratedFluidNetwork;
-import gregtech.api.metatileentity.implementations.integratedfluid.thermodynamics.ClosedFluidChamber;
 import gregtech.api.metatileentity.implementations.integratedfluid.state.IFNCanonicalState;
+import gregtech.api.metatileentity.implementations.integratedfluid.thermodynamics.ClosedFluidChamber;
 import gregtech.api.metatileentity.implementations.integratedfluid.thermodynamics.PureFluid;
 
 /** Physical working inventory. An unfinished batch cannot reach the outlet. */
@@ -20,10 +20,10 @@ public final class HeatPumpMachineProcessState {
     private ClosedFluidChamber partner = ClosedFluidChamber.empty(PureFluid.water(), VOLUME_L);
     public enum Layout { SINGLE, SPLIT, EXCHANGER }
 
-    public record Intake(IntegratedFluidNetwork primary, IntegratedFluidNetwork other, int liters, double primaryShare,
-        boolean bluePrimary) {
+    public record Intake(IntegratedFluidNetwork primary, int liters, double primaryShare, boolean bluePrimary) {
+
         Layout layout() {
-            return other != null ? Layout.EXCHANGER : primaryShare == 1 ? Layout.SINGLE : Layout.SPLIT;
+            return primaryShare == 1 ? Layout.SINGLE : Layout.SPLIT;
         }
     }
 
@@ -108,28 +108,20 @@ public final class HeatPumpMachineProcessState {
         // The physical heels stay on their original colors when the selected control stream changes
         var primaryHeel = bluePrimary == intake.bluePrimary() ? chamber : partner;
         var otherHeel = bluePrimary == intake.bluePrimary() ? partner : chamber;
-        switch (intake.layout()) {
-            case SINGLE -> {
-                var filled = intake.primary().fillMachineChamber(primaryHeel, intake.liters());
-                if (filled == primaryHeel) return false;
-                chamber = filled;
-                partner = otherHeel;
-            }
-            case SPLIT -> {
-                var filled = intake.primary().fillSplitChambers(primaryHeel, otherHeel, intake.liters(), intake.primaryShare());
-                if (filled == null) return false;
-                chamber = filled.first();
-                partner = filled.second();
-            }
-            case EXCHANGER -> {
-                var filled = intake.primary().fillIndependentChambers(intake.other(), primaryHeel, otherHeel, intake.liters());
-                if (filled == null) return false;
-                chamber = filled.primary();
-                partner = filled.partner();
-            }
+        Layout intakeLayout = intake.layout();
+        if (intakeLayout == Layout.SINGLE) {
+            var filled = intake.primary().fillMachineChamber(primaryHeel, intake.liters());
+            if (filled == primaryHeel) return false;
+            chamber = filled;
+            partner = otherHeel;
+        } else {
+            var filled = intake.primary().fillSplitChambers(primaryHeel, otherHeel, intake.liters(), intake.primaryShare());
+            if (filled == null) return false;
+            chamber = filled.first();
+            partner = filled.second();
         }
         signedPairCop = 0;
-        layout = intake.layout();
+        layout = intakeLayout;
         bluePrimary = intake.bluePrimary();
         primaryDelivered = false;
         partnerDelivered = false;
@@ -142,9 +134,11 @@ public final class HeatPumpMachineProcessState {
         boolean sameSide = bluePrimary == intake.bluePrimary();
         var first = sameSide ? chamber : partner;
         var second = sameSide ? partner : chamber;
-        var other = intake.other() == null ? intake.primary() : intake.other();
-        return intake.primary().getAmountQ() > 0 && intake.primary().getPressurePa() <= first.pressurePa()
-            || intake.layout() != Layout.SINGLE && other.getAmountQ() > 0 && other.getPressurePa() <= second.pressurePa();
+        var source = intake.primary();
+        if (source.getAmountQ() <= 0) return false;
+        double pressure = source.getPressurePa();
+        return pressure <= first.pressurePa()
+            || intake.layout() == Layout.SPLIT && pressure <= second.pressurePa();
     }
 
     public enum PressureBlock { NONE, SINGLE, RED, BLUE, BOTH }
@@ -207,9 +201,10 @@ public final class HeatPumpMachineProcessState {
             // The best possible step bounds the temperature lift before any EU is spent
             end = chamber.conditionToward(targetKelvin, initial.effectiveCop(), budget).chamber().state().temperatureKelvin();
         }
-        metrics = IFNMachineThermo.computeReservoirHeatPumpMetrics(current, end, ambientKelvin, heating);
-        var step = chamber.conditionToward(targetKelvin, metrics.effectiveCop(), budget);
+        var estimate = IFNMachineThermo.computeReservoirHeatPumpMetrics(current, end, ambientKelvin, heating);
+        var step = chamber.conditionToward(targetKelvin, estimate.effectiveCop(), budget);
         if (step.workEu() > availableEu || (step.workEu() > 0 && !pay.test(step.workEu()))) return 0;
+        if (step.workEu() > 0) recordPaidStep(estimate, estimate.temperatureDelta(), step.chamber(), step.workEu());
         chamber = step.chamber();
         if (signedWorkPerTick != 0) ticksLeft--;
         ready = step.complete() || (signedWorkPerTick != 0 && ticksLeft == 0);
@@ -251,9 +246,7 @@ public final class HeatPumpMachineProcessState {
         if (step.workEu() > 0) {
             double primaryT = step.primary().state().temperatureKelvin();
             var finalLift = IFNMachineThermo.computeReservoirHeatPumpMetrics(primaryT, primaryT, step.partner().state().temperatureKelvin(), heating);
-            float measuredCop = (float) (step.primary().totalEnergyEu().subtract(chamber.totalEnergyEu()).abs().doubleValue() / step.workEu());
-            metrics = new IFNMachineThermo.HeatPumpMetrics(finalLift.cop(), finalLift.efficiencyPenalty(),
-                Math.abs(primaryT - step.partner().state().temperatureKelvin()), measuredCop);
+            recordPaidStep(finalLift, Math.abs(primaryT - step.partner().state().temperatureKelvin()), step.primary(), step.workEu());
         }
         chamber = step.primary();
         partner = step.partner();
@@ -262,11 +255,17 @@ public final class HeatPumpMachineProcessState {
         return step.workEu();
     }
 
+    private void recordPaidStep(IFNMachineThermo.HeatPumpMetrics lift, double temperatureDelta, ClosedFluidChamber after,
+        long workEu) {
+        double heatEu = after.totalEnergyEu().subtract(chamber.totalEnergyEu()).abs().doubleValue();
+        metrics = new IFNMachineThermo.HeatPumpMetrics(lift.cop(), lift.efficiencyPenalty(), temperatureDelta,
+            (float) (heatEu / workEu));
+    }
+
     public void save(NBTTagCompound tag) {
         IFNCanonicalState.writeWorkingChamber(tag, "pumpPartner", partner);
         tag.setDouble("pumpPairCop", signedPairCop);
         tag.setBoolean("pumpSplit", layout == Layout.SPLIT);
-        tag.setBoolean("pumpExchanger", layout == Layout.EXCHANGER);
         tag.setBoolean("pumpBluePrimary", bluePrimary);
         tag.setBoolean("pumpPrimaryDelivered", primaryDelivered);
         tag.setBoolean("pumpPartnerDelivered", partnerDelivered);
@@ -282,7 +281,7 @@ public final class HeatPumpMachineProcessState {
     public void load(NBTTagCompound tag) {
         partner = IFNCanonicalState.readWorkingChamber(tag, "pumpPartner", VOLUME_L);
         signedPairCop = tag.getDouble("pumpPairCop");
-        layout = tag.getBoolean("pumpExchanger") ? Layout.EXCHANGER : tag.getBoolean("pumpSplit") ? Layout.SPLIT : Layout.SINGLE;
+        layout = tag.getBoolean("pumpSplit") ? Layout.SPLIT : Layout.SINGLE;
         bluePrimary = tag.getBoolean("pumpBluePrimary");
         primaryDelivered = tag.getBoolean("pumpPrimaryDelivered");
         partnerDelivered = tag.getBoolean("pumpPartnerDelivered");

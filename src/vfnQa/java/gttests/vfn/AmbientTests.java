@@ -10,6 +10,7 @@ import com.gtnewhorizons.horizonqa.api.annotation.GameTest;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTestHolder;
 
 import gregtech.api.enums.Mods;
+import gregtech.api.metatileentity.implementations.integratedfluid.IFNAmbientTemperature;
 import gregtech.api.metatileentity.implementations.integratedfluid.IntegratedFluidNetwork;
 import gregtech.api.metatileentity.implementations.integratedfluid.MTEIntegratedFluidInjectorHatch;
 import gregtech.api.metatileentity.implementations.integratedfluid.MTEIntegratedFluidPipe;
@@ -18,7 +19,7 @@ import gregtech.api.metatileentity.implementations.integratedfluid.MTEIntegrated
 public class AmbientTests {
 
     static final class AmbientMeter {
-        private long heatMicroEu;
+        private long heatMicroEu, receivedMicroEu;
         private IntegratedFluidNetwork observed;
         private long sampledTick = Long.MIN_VALUE;
 
@@ -30,12 +31,15 @@ public class AmbientTests {
                     sampledTick = chamber == null ? Long.MIN_VALUE : chamber.getAmbientExchangeTick();
                 } else if (chamber != null && sampledTick != chamber.getAmbientExchangeTick()) {
                     sampledTick = chamber.getAmbientExchangeTick();
-                    heatMicroEu = Math.addExact(heatMicroEu, chamber.getAmbientHeatMicroEu());
+                    long contact = chamber.getAmbientHeatMicroEu();
+                    heatMicroEu = Math.addExact(heatMicroEu, contact);
+                    if (contact > 0) receivedMicroEu = Math.addExact(receivedMicroEu, contact);
                 }
             });
         }
 
         long heatMicroEu() { return heatMicroEu; }
+        long receivedMicroEu() { return receivedMicroEu; }
 
         long withoutAmbient(IntegratedFluidNetwork network) {
             return Math.subtractExact(network.getCanonicalState().totalEnergy().rawUnits(), heatMicroEu);
@@ -93,12 +97,13 @@ public class AmbientTests {
         var pipe = (MTEIntegratedFluidPipe) InjectorTests.placeHatch(h, "source", (short) 5770, ForgeDirection.WEST)
             .getMetaTileEntity();
         var meter = new AmbientMeter(h, pipe::getNetwork);
-        long mass = 457100L, heat = mass * 2242506L;
+        // Start far enough above 10 bar to warn, but recover before rupture rolls begin
+        long mass = 456_300L, heat = mass * 2_242_506L;
         h.startSequence().thenIdle(20).thenExecute(() -> {
             var circuit = pipe.getNetwork();
             circuit.replaceCanonicalState(gregtech.api.metatileentity.implementations.integratedfluid.state.IFNCanonicalState
                 .fromRaw("water", mass, heat));
-            h.assertTrue(circuit.getPressure() > 10 && circuit.getPressure() < 10.05, "Just over the pipe rating");
+            h.assertTrue(circuit.getPressure() > 10 && circuit.getPressure() < 10.005, "Just over the pipe rating");
         }).thenWaitUntil(() -> h.assertTrue(pipe.getNetwork().getPressureWarningTicks() > 0, "Server raised the warning"))
             .thenWaitUntil(() -> {
                 var circuit = pipe.getNetwork();
@@ -111,7 +116,7 @@ public class AmbientTests {
             }).thenSucceed();
     }
 
-    @GameTest(template = "regulator", timeoutTicks = 1400)
+    @GameTest(template = "regulator", timeoutTicks = 10_000)
     public static void sealedHeliumWarmsAcrossTwoBar(GameTestHelper helper) {
         var line = place(helper);
         var meter = new AmbientMeter(helper, line.pipe()::getNetwork);
@@ -132,7 +137,7 @@ public class AmbientTests {
         }).thenSucceed();
     }
 
-    @GameTest(template = "regulator", timeoutTicks = 1400)
+    @GameTest(template = "regulator", timeoutTicks = 8_000)
     public static void warmAmbientThawsStationaryCharge(GameTestHelper helper) {
         var line = place(helper);
         var meter = new AmbientMeter(helper, line.pipe()::getNetwork);
@@ -156,24 +161,38 @@ public class AmbientTests {
             .thenSucceed();
     }
 
-    @GameTest(template = "regulator", timeoutTicks = 1400)
+    @GameTest(template = "regulator", timeoutTicks = 8_000)
     public static void steamCondensesInSealedPipe(GameTestHelper helper) {
         var line = place(helper);
         var meter = new AmbientMeter(helper, line.pipe()::getNetwork);
         long[] initial = new long[1];
+        long[] startTick = new long[1];
+        long[] startEnergy = new long[1];
         float[] startKelvin = new float[1];
         helper.startSequence()
             .thenWaitUntil(() -> line.ready(helper))
             .thenExecute(() -> {
                 line.charge(helper);
                 initial[0] = meter.withoutAmbient(line.pipe().getNetwork());
-                startKelvin[0] = line.pipe().getNetwork().getTemperature();
             })
             .thenWaitUntil(() -> helper.assertTrue(line.pipe().getNetwork().getAmbientHeatMicroEu() < 0, "First cooling step"))
             .thenExecute(() -> {
-                double firstHeat = line.pipe().getNetwork().getAmbientHeatMicroEu() / 1_000_000d;
-                helper.assertTrue(Math.abs(firstHeat - (300 - startKelvin[0])) < 0.00005,
-                    "One pipe exchanges 1 EU/K over 20 ticks");
+                var network = line.pipe().getNetwork();
+                startTick[0] = network.getAmbientExchangeTick();
+                startEnergy[0] = network.getCanonicalState().totalEnergy().rawUnits();
+                startKelvin[0] = network.getTemperature();
+            })
+            .thenWaitUntil(() -> helper.assertTrue(line.pipe().getNetwork().getAmbientExchangeTick() - startTick[0] >= 60,
+                "Measure cooling over at least 60 ticks"))
+            .thenExecute(() -> {
+                var network = line.pipe().getNetwork();
+                long elapsed = network.getAmbientExchangeTick() - startTick[0];
+                double ambient = IFNAmbientTemperature.getAmbientTemperature(helper.getWorld());
+                double meanLift = (startKelvin[0] + network.getTemperature()) / 2.0 - ambient;
+                double lostEu = (startEnergy[0] - network.getCanonicalState().totalEnergy().rawUnits()) / 1_000_000d;
+                double conductance = lostEu / (elapsed * meanLift);
+                helper.assertTrue(Math.abs(conductance - 0.005) < 0.00015,
+                    "Measured single-pipe conductance: " + conductance + " EU/(tick K) over " + elapsed + " ticks");
             })
             .thenWaitUntil(() -> line.condensed(helper))
             .thenExecute(() -> helper.assertEquals(initial[0], meter.withoutAmbient(line.pipe().getNetwork()),

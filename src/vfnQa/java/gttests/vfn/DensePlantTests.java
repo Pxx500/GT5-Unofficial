@@ -373,6 +373,14 @@ public class DensePlantTests {
                 h.assertTrue(paid > 0, "The return pump drew electricity");
                 h.assertEquals((b.heat-a.heat+paid-generated)*1_000_000L, b.withoutAmbient-a.withoutAmbient + b.sink-a.sink,
                     "Both thermal circuits close against the metered boiler and shafts");
+                // Include the finite sink and the electrical buffers. Internal pump and turbine work cancel
+                long electricGain = b.electricity - a.electricity;
+                long thermalChange = b.withoutAmbient - a.withoutAmbient + b.sink - a.sink;
+                long unaccountedLoss = (b.heat - a.heat - electricGain) * 1_000_000L - thermalChange;
+                h.assertTrue(unaccountedLoss >= 0, "Whole plant must not create energy: " + unaccountedLoss + " microEU loss");
+                h.recordDiagnostic("Plant boundary " + n + ": boiler=" + (b.heat-a.heat) + " EU, electric gain including load="
+                    + electricGain + " EU, ambient-adjusted thermal change=" + thermalChange + " microEU, loss="
+                    + unaccountedLoss + " microEU");
                 h.assertTrue(rig.minHot > 849 && rig.maxHot < 851 && rig.minCold > 649 && rig.maxCold < 651,
                     "Both temperatures remain within one kelvin");
                 rig.resetExtrema();

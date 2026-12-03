@@ -600,6 +600,32 @@ public final class PureFluid {
         return maxTemperature;
     }
 
+    /** Enthalpy of a flowing portion at the metering pressure, including phase changes. */
+    double streamEnthalpy(double kelvin, double pa, boolean vaporAtBoiling) {
+        if (cubicModel() != null) return cubicModel().at(kelvin).atPressure(pa, vaporAtBoiling).specificEnthalpyEuPerKg();
+        if (kelvin > crossover.startK) return hotStreamAtPressure(kelvin, pa).enthalpy();
+        double saturation = saturationPressure(kelvin);
+        if (pa < saturation || pa == saturation && vaporAtBoiling) return vaporEnthalpy(kelvin);
+        return condensedEnthalpy(kelvin, pa, kelvin < meltingTemperature);
+    }
+
+    double streamKelvin(double h, double pa) {
+        double lo = minTemperature, hi = maxTemperature;
+        double lowH = streamEnthalpy(lo, pa, false), highH = streamEnthalpy(hi, pa, true);
+        if (h < lowH || h > highH)
+            throw new UnsupportedStateException("Stream enthalpy outside the supported temperature range");
+        // Interpolate sensible heat. Bisect across latent-heat jumps and flat endpoints
+        for (int i = 0; hi - lo > 1e-8 && i < TEMPERATURE_ITERATIONS; i++) {
+            double mid = lo + (hi - lo) * ((h - lowH) / (highH - lowH));
+            if (!(mid > lo && mid < hi) || i % 3 == 2) mid = (lo + hi) / 2;
+            double midH = streamEnthalpy(mid, pa, false);
+            if (Math.abs(midH - h) <= 1e-8) return mid;
+            if (midH < h) { lo = mid; lowH = midH; }
+            else { hi = mid; highH = midH; }
+        }
+        return (lo + hi) / 2;
+    }
+
     double specificTotalEnergyAtTemperature(ChamberVolume volume, double mass, double temperatureKelvin) {
         if (!Double.isFinite(temperatureKelvin) || temperatureKelvin < minTemperature
             || temperatureKelvin > maxTemperature) {
@@ -640,14 +666,10 @@ public final class PureFluid {
         specificVolume = volume.litersAtPressure(pressure) / mass;
 
         double logTemperature = Math.log(temperature / referenceTemperature);
-        double condensedEnthalpy = liquidHeatCapacity * (temperature - referenceTemperature)
-            + liquidPressureEnergy(pressure);
+        double condensedEnthalpy = condensedEnthalpy(temperature, pressure, solidCondensate);
         double vaporEnthalpy = vaporEnthalpy(temperature);
         double condensedEntropy = liquidHeatCapacity * logTemperature;
         if (solidCondensate) {
-            condensedEnthalpy = liquidHeatCapacity * (meltingTemperature - referenceTemperature) - fusionEnthalpy
-                + solidHeatCapacity * (temperature - meltingTemperature)
-                + liquidPressureEnergy(pressure);
             condensedEntropy = liquidHeatCapacity * Math.log(meltingTemperature / referenceTemperature)
                 - fusionEnthalpy / meltingTemperature
                 + solidHeatCapacity * Math.log(temperature / meltingTemperature);
@@ -691,6 +713,12 @@ public final class PureFluid {
         return PRESSURE_VOLUME_TO_EU * liquidReferenceVolume
             * (liquidBulkModulus + referencePressure)
             * Math.log1p((pressure - referencePressure) / (liquidBulkModulus + referencePressure));
+    }
+
+    private double condensedEnthalpy(double kelvin, double pa, boolean solid) {
+        return (solid ? liquidHeatCapacity * (meltingTemperature - referenceTemperature) - fusionEnthalpy
+            + solidHeatCapacity * (kelvin - meltingTemperature) : liquidHeatCapacity * (kelvin - referenceTemperature))
+            + liquidPressureEnergy(pa);
     }
 
     double liquidVolume(double pressure) {

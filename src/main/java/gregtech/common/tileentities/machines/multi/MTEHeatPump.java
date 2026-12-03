@@ -7,6 +7,7 @@ import static gregtech.api.util.GTStructureUtility.ofHatchAdder;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalDouble;
 
 import net.minecraft.item.ItemStack;
 import net.minecraftforge.common.util.ForgeDirection;
@@ -192,17 +193,17 @@ public class MTEHeatPump extends MTEEnhancedMultiBlockBase<MTEHeatPump> implemen
     public @NotNull CheckRecipeResult checkProcessing() {
         if (machineProcessState.awaitingTemperatureChange()) return SimpleCheckRecipeResult.ofFailure("vfn_paired_temperature_limit");
         Layout layout = activeLayout();
-        boolean paired = layout != Layout.SINGLE, hx = layout == Layout.EXCHANGER;
-        if (!hx && (mIntegratedInputHatches.size() != 1 || mIntegratedOutputHatches.size() != (paired ? 2 : 1)))
+        if (layout == Layout.EXCHANGER) return runFlowStroke();
+        boolean paired = layout == Layout.SPLIT;
+        if (mIntegratedInputHatches.size() != 1 || mIntegratedOutputHatches.size() != (paired ? 2 : 1))
             return CheckRecipeResultRegistry.NO_RECIPE;
         boolean blue = bluePrimary();
         int otherColor = blue ? IFNHeatPumpHatchLayout.RED : IFNHeatPumpHatchLayout.BLUE;
         var inlet = controlledInlet();
-        var otherInlet = hx ? coloredInlet(otherColor) : null;
         var outlet = controlledOutlet();
         var otherOutlet = paired ? coloredOutlet(otherColor) : null;
         if (paired && (outlet == null || otherOutlet == null || outlet == otherOutlet || inlet == otherOutlet
-            || (hx ? otherInlet == null || inlet == otherInlet || outlet == otherInlet : inlet == outlet)))
+            || inlet == outlet))
             return CheckRecipeResultRegistry.NO_RECIPE;
         if (machineProcessState.ready()) {
             if (machineProcessState.discharge(outlet, otherOutlet)) getBaseMetaTileEntity().markDirty();
@@ -220,10 +221,10 @@ public class MTEHeatPump extends MTEEnhancedMultiBlockBase<MTEHeatPump> implemen
             if (layout != activeLayout() || blue != bluePrimary()) return CheckRecipeResultRegistry.NO_RECIPE;
             if (!IFNNetworkTransferGate.isOperational(outlet) || (paired && !IFNNetworkTransferGate.isOperational(otherOutlet)))
                 return SimpleCheckRecipeResult.ofFailure("vfn_disconnected_outlet");
-            if (!IFNNetworkTransferGate.isOperational(inlet) || (hx && !IFNNetworkTransferGate.isOperational(otherInlet)))
+            if (!IFNNetworkTransferGate.isOperational(inlet))
                 return CheckRecipeResultRegistry.NO_RECIPE;
-            var intake = new Intake(inlet, otherInlet, fluidAmountPerOperation, layout == Layout.SPLIT ? splitRatio : 1, blue);
-            boolean heating = hx ? !blue : targetHeating;
+            var intake = new Intake(inlet, fluidAmountPerOperation, paired ? splitRatio : 1, blue);
+            boolean heating = targetHeating;
             boolean admitted;
             if (operatingMode == HeatPumpMode.TARGET_ENERGY) {
                 admitted = machineProcessState.fillForPower(intake, targetEnergyPerTick, heating);
@@ -236,16 +237,15 @@ public class MTEHeatPump extends MTEEnhancedMultiBlockBase<MTEHeatPump> implemen
                     : targetTemperature;
                 if (inlet.getAmountQ() > 0 && !inlet.supportsFluidTemperature(target))
                     return SimpleCheckRecipeResult.ofFailure("awaiting_configuration");
-                boolean directional = hx || copControl;
+                boolean directional = copControl;
                 admitted = machineProcessState.fill(intake, target,
                     directional && !heating ? Double.POSITIVE_INFINITY : lowerTemperatureTolerance,
                     directional && heating ? Double.POSITIVE_INFINITY : upperTemperatureTolerance);
             }
             if (!admitted) {
                 if (machineProcessState.inletPressureTooLow(intake)) return SimpleCheckRecipeResult.ofFailure("vfn_inlet_head");
-                if (inlet.intakeStrokeTooSmall(intake.liters(), intake.primaryShare())
-                    || hx && otherInlet.intakeStrokeTooSmall(intake.liters(), 1)) return SimpleCheckRecipeResult.ofFailure("vfn_inlet_portion");
-                if (inlet.getAmountQ() > 0 && (!hx || otherInlet.getAmountQ() > 0))
+                if (inlet.intakeStrokeTooSmall(intake.liters(), intake.primaryShare())) return SimpleCheckRecipeResult.ofFailure("vfn_inlet_portion");
+                if (inlet.getAmountQ() > 0)
                     return SimpleCheckRecipeResult.ofFailure("vfn_chamber_intake");
                 return CheckRecipeResultRegistry.NO_RECIPE;
             }
@@ -262,12 +262,7 @@ public class MTEHeatPump extends MTEEnhancedMultiBlockBase<MTEHeatPump> implemen
         totalEnergyCost = 0;
         mEUt = 0;
         if (machineProcessState.active() && !machineProcessState.ready()) {
-            long budget = Math.min(Integer.MAX_VALUE, getMaxInputPower());
-            long available = 0;
-            for (var hatch : mEnergyHatches) {
-                if (hatch.isValid()) available += Math.min(budget - available, hatch.getBaseMetaTileEntity().getStoredEU());
-                if (available == budget) break;
-            }
+            long available = availableWorkEu();
             double ambient = IFNAmbientTemperature.getAmbientTemperature(getBaseMetaTileEntity().getWorld());
             long spent = machineProcessState.advance(ambient, available, this::drainEnergyInput);
             if (spent > 0) applyHeatPumpMetrics(machineProcessState.metrics());
@@ -283,6 +278,72 @@ public class MTEHeatPump extends MTEEnhancedMultiBlockBase<MTEHeatPump> implemen
         }
         if (!machineProcessState.active() || machineProcessState.ready()) mMaxProgresstime = mProgresstime + 1;
         return true;
+    }
+
+    private long availableWorkEu() {
+        long limit = Math.min(Integer.MAX_VALUE, getMaxInputPower());
+        long available = 0;
+        for (var hatch : mEnergyHatches) {
+            if (hatch.isValid()) available += Math.min(limit - available, hatch.getBaseMetaTileEntity().getStoredEU());
+            if (available == limit) break;
+        }
+        return available;
+    }
+
+    private CheckRecipeResult runFlowStroke() {
+        totalEnergyCost = 0;
+        mEUt = 0;
+        effectiveCOP = 0;
+        boolean heating = configuringHotStream;
+        int primaryColor = heating ? IFNHeatPumpHatchLayout.RED : IFNHeatPumpHatchLayout.BLUE;
+        int otherColor = heating ? IFNHeatPumpHatchLayout.BLUE : IFNHeatPumpHatchLayout.RED;
+        var source = coloredInlet(primaryColor);
+        var outlet = coloredOutlet(primaryColor);
+        var other = coloredInlet(otherColor);
+        var otherOutlet = coloredOutlet(otherColor);
+        if (!IFNNetworkTransferGate.isOperational(outlet) || !IFNNetworkTransferGate.isOperational(otherOutlet))
+            return SimpleCheckRecipeResult.ofFailure("vfn_disconnected_outlet");
+        if (!IFNNetworkTransferGate.isOperational(source) || !IFNNetworkTransferGate.isOperational(other)
+            || source.getAmountQ() == 0 || other.getAmountQ() == 0) return CheckRecipeResultRegistry.NO_RECIPE;
+        boolean primaryBlocked = source.getPressurePa() <= outlet.getPressurePa();
+        boolean otherBlocked = other.getPressurePa() <= otherOutlet.getPressurePa();
+        if (primaryBlocked || otherBlocked) {
+            if (primaryBlocked && otherBlocked) return SimpleCheckRecipeResult.ofFailure("vfn_both_outlet_heads");
+            return SimpleCheckRecipeResult.ofFailure(primaryBlocked == heating ? "vfn_red_outlet_head" : "vfn_blue_outlet_head");
+        }
+
+        OptionalDouble target = OptionalDouble.empty();
+        if (operatingMode == HeatPumpMode.TARGET_TEMPERATURE) {
+            if (!source.supportsFluidTemperature(targetTemperature)) return SimpleCheckRecipeResult.ofFailure("awaiting_configuration");
+            target = OptionalDouble.of(targetTemperature);
+        }
+        long available = availableWorkEu();
+        long budget = operatingMode == HeatPumpMode.TARGET_ENERGY ? Math.min(available, targetEnergyPerTick) : available;
+        var stroke = source.conditionFlowPair(outlet, other, otherOutlet, fluidAmountPerOperation, target, heating, budget,
+            operatingMode == HeatPumpMode.TARGET_COP ? targetCOP : 0,
+            target.isPresent() ? (heating ? lowerTemperatureTolerance : upperTemperatureTolerance) : 0, this::drainEnergyInput);
+        if (stroke == null) {
+            boolean primaryShort = source.intakeStrokeTooSmall(fluidAmountPerOperation, 1);
+            boolean otherShort = other.intakeStrokeTooSmall(fluidAmountPerOperation, 1);
+            if (primaryShort && otherShort) return SimpleCheckRecipeResult.ofFailure("vfn_both_inlet_portions");
+            if (primaryShort || otherShort)
+                return SimpleCheckRecipeResult.ofFailure(primaryShort == heating ? "vfn_red_inlet_portion" : "vfn_blue_inlet_portion");
+            return SimpleCheckRecipeResult.ofFailure("vfn_no_coupled_stroke");
+        }
+        double primaryK = stroke.primaryTemperatureK();
+        double otherK = stroke.partnerTemperatureK();
+        var lift = IFNMachineThermo.computeReservoirHeatPumpMetrics(primaryK, primaryK, otherK, heating);
+        currentCOP = lift.cop();
+        currentEfficiencyPenalty = lift.efficiencyPenalty();
+        currentTemperatureDelta = (float) Math.abs(primaryK - otherK);
+        effectiveCOP = stroke.workEu() == 0 ? 0 : (float) (stroke.usefulHeatEu() / stroke.workEu());
+        currentOutputTemperature = (float) primaryK;
+        totalEnergyCost = (int) stroke.workEu();
+        mEUt = -totalEnergyCost;
+        mEfficiency = 10000;
+        mMaxProgresstime = 1;
+        getBaseMetaTileEntity().markDirty();
+        return CheckRecipeResultRegistry.SUCCESSFUL;
     }
 
     @Override
@@ -405,11 +466,9 @@ public class MTEHeatPump extends MTEEnhancedMultiBlockBase<MTEHeatPump> implemen
         if (!Float.isFinite(temperature) || temperature <= 0) return;
         this.targetTemperature = temperature;
         if (operatingMode != HeatPumpMode.TARGET_TEMPERATURE || !machineProcessState.awaitingTemperatureChange()
-            || configuredLayout() != machineProcessState.layout()
-            || (heatExchangerMode && !configuringHotStream) != machineProcessState.bluePrimary()) return;
-        double lower = heatExchangerMode && !configuringHotStream ? Double.POSITIVE_INFINITY : lowerTemperatureTolerance;
-        double upper = heatExchangerMode && configuringHotStream ? Double.POSITIVE_INFINITY : upperTemperatureTolerance;
-        if (machineProcessState.retargetStalledCharge(temperature, lower, upper)) getBaseMetaTileEntity().markDirty();
+            || configuredLayout() != machineProcessState.layout()) return;
+        if (machineProcessState.retargetStalledCharge(temperature, lowerTemperatureTolerance, upperTemperatureTolerance))
+            getBaseMetaTileEntity().markDirty();
     }
 
     // Universal value - interpreted based on operating mode
