@@ -2,16 +2,14 @@
 name: Build and test
 
 on:
-  pull_request:
-    branches: [ master, main, release/** ]
-
   push:
-    branches: [ master, main, release/** ]
+    branches: [ ci-timing-base, ci-timing-temurin, ci-timing-rfg ]
 
 jobs:
   build-and-test:
-    uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@master
-    secrets: inherit
+    uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@6e85640042e246a63f97dc2dd67993740014a3d8
     with:
      timeout: 150
      horizonqa: true
+     java-distribution: ${{ github.ref_name == 'ci-timing-base' && 'zulu' || 'temurin' }}
+     cache-rfg: ${{ github.ref_name == 'ci-timing-rfg' }}
