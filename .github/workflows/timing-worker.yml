@@ -85,7 +85,6 @@ jobs:
     steps:
     - name: Install Ubuntu dependencies
       run: |
-        if dpkg-query -W -f='${db:Status-Status}\n' mesa-utils xvfb x11-xserver-utils 2>/dev/null | grep -cx installed | grep -qx 3; then exit 0; fi
         sudo apt-get update -y
         sudo apt-get install -y mesa-utils xvfb x11-xserver-utils
     - name: Checkout mod repo
@@ -94,6 +93,12 @@ jobs:
         fetch-depth: 0
         filter: blob:none
         submodules: recursive
+    - name: Verify version detection with an upstream tag in this runner only
+      run: |
+        git tag 5.09.55.75 a51b1854252448571aab8b5abceee23a02bc32ba
+        git describe --tags --first-parent --abbrev=7 HEAD | grep '^5[.]09[.]55[.]75-'
+        git rev-parse --is-shallow-repository | grep '^false$'
+        git config --get remote.origin.partialclonefilter | grep '^blob:none$'
     - name: Checkout workflows repo
       uses: actions/checkout@v5
       with:
@@ -193,9 +198,12 @@ jobs:
         path: ${{ env.RFG_CACHE_PATHS }}
         key: ${{ steps.rfg-key.outputs.key }}
 
+    - name: Compile the mod
+      run: ./gradlew --build-cache --info --stacktrace assemble
+
     - name: Run post-build checks
       id: build_mod
-      run: xvfb-run --server-args="-screen 0 1366x768x24" ./gradlew --build-cache --info --stacktrace assemble build
+      run: xvfb-run --server-args="-screen 0 1366x768x24" ./gradlew --build-cache --info --stacktrace build
 
     - name: Summarize test results
       id: test_results
@@ -355,7 +363,6 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: ${{ github.repository_id }}-build-libs
-        compression-level: 0
         path: build/libs/
         retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
