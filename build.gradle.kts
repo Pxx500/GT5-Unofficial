@@ -5,6 +5,8 @@ plugins {
     id("com.gtnewhorizons.gtnhconvention")
 }
 
+version = "5.09.55.75-1-g3c404b0"
+
 tasks.test.configure {
     useJUnitPlatform()
     testLogging {
