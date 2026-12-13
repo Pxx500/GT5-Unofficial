@@ -5,11 +5,29 @@ on:
   push:
     branches: [ ci-timing-base, ci-timing-temurin, ci-timing-rfg ]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
-    uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@6e85640042e246a63f97dc2dd67993740014a3d8
-    with:
-     timeout: 150
-     horizonqa: true
-     java-distribution: ${{ github.ref_name == 'ci-timing-base' && 'zulu' || 'temurin' }}
-     cache-rfg: ${{ github.ref_name == 'ci-timing-rfg' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: ${{ github.ref_name == 'ci-timing-base' && 'zulu' || 'temurin' }}
+          java-version: |
+            8
+            17
+            21
+            25
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
+      - name: Populate the dependency cache for the benchmark branches
+        run: |
+          chmod +x gradlew
+          ./gradlew --build-cache --stacktrace setupCIWorkspace

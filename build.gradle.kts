@@ -6,11 +6,6 @@ plugins {
 }
 
 version = "5.09.55.75-1-g3c404b0"
-repositories.withType<org.gradle.api.artifacts.repositories.MavenArtifactRepository>().configureEach {
-    if (url.host == "gregtech.overminddl1.com") {
-        content { excludeGroupByRegex(".*") }
-    }
-}
 
 tasks.test.configure {
     useJUnitPlatform()
