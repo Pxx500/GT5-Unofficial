@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-and-test:
-    uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@6e85640042e246a63f97dc2dd67993740014a3d8
+    uses: ./.github/workflows/timing-worker.yml
     with:
      timeout: 150
      horizonqa: true
